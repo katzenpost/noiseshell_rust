@@ -1,0 +1,28 @@
+[package]
+name = "noisesh"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+aes-gcm = "0.11.1"
+argon2 = "0.6.0"
+base64 = "0.23.1"
+blake2 = "0.11.0"
+chacha20poly1305 = "0.11.0"
+clap = { version = "4.6.10", features = ["derive"] }
+clap_complete = "4.6.12"
+getrandom = { version = "0.4.4", features = ["sys_rng"] }
+hpqc = { git = "https://github.com/katzenpost/hpqc", rev = "813191c342a059db252734f4e45c32d988308817" }
+minicbor = { version = "2.3.1", features = ["alloc"] }
+pem = "4.0.0"
+rpassword = "7.5.5"
+serde = { version = "1.0.230", features = ["derive"] }
+sha2 = "0.11.3"
+thiserror = "2.0.21"
+toml = "1.2.3"
+zeroize = "1.9.2"
+
+[dev-dependencies]
+hex = "0.4.3"
+serde_json = "1.0.157"
+tempfile = "3.27.0"
