@@ -257,28 +257,32 @@ pub fn encode_request(body: &Body) -> Params {
 /// Returns [`Error::UnknownRequest`] for an undefined kind and
 /// [`Error::Body`] for params that are not the kind's body.
 pub fn decode_request(kind: &str, params: &[u8]) -> Result<Body, Error> {
-    if !REQUESTS.contains(&kind) {
-        return Err(Error::UnknownRequest(kind.to_string()));
-    }
-    decode_body(kind, params).map_err(|source| Error::Body {
+    let key_count = key_count(kind).ok_or_else(|| Error::UnknownRequest(kind.to_string()))?;
+    decode_body(kind, key_count, params).map_err(|source| Error::Body {
         kind: kind.to_string(),
         source,
     })
 }
 
-fn decode_body(kind: &str, params: &[u8]) -> Result<Body, cbor::Error> {
-    let value = if params.is_empty() {
-        Value::Map(Vec::new())
-    } else {
-        cbor::decode(params, &frame::LIMITS)?
-    };
-    let key_count = match kind {
+/// How many map keys the body of a request kind defines (keys 0 up to it).
+fn key_count(kind: &str) -> Option<u64> {
+    let count = match kind {
         REQUEST_SHELL => 0,
         REQUEST_EXEC | REQUEST_SUBSYSTEM | REQUEST_SIGNAL | REQUEST_EXIT_STATUS => 1,
         REQUEST_ENV => 2,
         REQUEST_EXIT_SIGNAL => 3,
         REQUEST_WINCH => 4,
-        _ => 5,
+        REQUEST_PTY => 5,
+        _ => return None,
+    };
+    Some(count)
+}
+
+fn decode_body(kind: &str, key_count: u64, params: &[u8]) -> Result<Body, cbor::Error> {
+    let value = if params.is_empty() {
+        Value::Map(Vec::new())
+    } else {
+        cbor::decode(params, &frame::LIMITS)?
     };
     let mut f = IntMap::new(value, key_count)?;
     let body = match kind {
@@ -306,11 +310,12 @@ fn decode_body(kind: &str, params: &[u8]) -> Result<Body, cbor::Error> {
         }),
         REQUEST_SIGNAL => Body::Signal(Signal { name: f.text(0)? }),
         REQUEST_EXIT_STATUS => Body::ExitStatus(ExitStatus { status: f.u32(0)? }),
-        _ => Body::ExitSignal(ExitSignal {
+        REQUEST_EXIT_SIGNAL => Body::ExitSignal(ExitSignal {
             signal: f.text(0)?,
             core_dumped: f.bool(1)?,
             message: f.text(2)?,
         }),
+        other => return Err(cbor::Error::Malformed(format!("no body for {other:?}"))),
     };
     Ok(body)
 }
