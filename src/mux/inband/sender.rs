@@ -70,17 +70,22 @@ impl Sender {
     /// interval after the previous record. `None` once the connection has
     /// ended.
     fn wait_for_work(&self) -> Option<Work> {
-        let policy = &self.shared.policy;
         let mut due: Option<Instant> = None;
         let mut state = self.shared.lock();
         loop {
+            #[cfg(test)]
+            {
+                state.sender_wakeups += 1;
+            }
             if state.closed.is_some() {
                 return None;
             }
             if state.flush_requests > state.flushes_done {
                 return Some(Work::Flush(state.flush_requests));
             }
-            if state.pending_bytes + ARRAY_HEADER_MAX >= policy.record_plaintext {
+            if !state.pending.is_empty()
+                && self.fills_record(state.pending_bytes + ARRAY_HEADER_MAX)
+            {
                 return Some(Work::FullRecords);
             }
             if state.pending.is_empty() {
@@ -124,8 +129,16 @@ impl Sender {
         Ok(())
     }
 
+    /// Whether a batch of `size` plaintext bytes, head included, fills the
+    /// record target. Both the wakeup and the batching decide on this, so a
+    /// wakeup for full records always sends at least one.
+    fn fills_record(&self, size: usize) -> bool {
+        size >= self.shared.policy.record_plaintext
+    }
+
     /// Takes the frames of the next record, or `None` if what is pending
-    /// should wait for the clock. The first frame is always taken, so a
+    /// should wait for the clock: only a last batch under the record target
+    /// waits, unless `everything`. The first frame is always taken, so a
     /// frame larger than the record target still goes out.
     fn take_batch(&mut self, everything: bool) -> Result<Option<Batch>, Error> {
         let record_plaintext = self.shared.policy.record_plaintext;
@@ -142,7 +155,7 @@ impl Sender {
             items.extend(state.pending.pop_front());
         }
         let last = state.pending.is_empty();
-        if items.is_empty() || (last && !everything) {
+        if items.is_empty() || (last && !everything && !self.fills_record(size)) {
             for item in items.into_iter().rev() {
                 state.pending_bytes += item.len();
                 state.pending.push_front(item);
@@ -168,5 +181,164 @@ impl Sender {
             rekey,
             last,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Read, Write};
+    use std::sync::{Condvar, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
+    use super::*;
+    use crate::mux::inband::Policy;
+    use crate::noise::{KEY_SIZE, LENGTH_PREFIX_SIZE};
+    use crate::protocol::Cipher;
+
+    const KEY: [u8; KEY_SIZE] = [7; KEY_SIZE];
+    /// Far longer than any test waits: only a full record can make the
+    /// sender write.
+    const CLOCK: Duration = Duration::from_secs(3600);
+    const PROMPTLY: Duration = Duration::from_secs(5);
+    /// A waiting sender wakes once per frame queued, once to send and once
+    /// to stop; a spinning one wakes without end.
+    const FEW_WAKEUPS: usize = 10;
+
+    /// Collects the bytes the sender writes.
+    #[derive(Clone, Default)]
+    struct Sink(Arc<(Mutex<Vec<u8>>, Condvar)>);
+
+    impl Sink {
+        /// The bytes written once there are `len`, or when `timeout` passes.
+        fn wait_for(&self, len: usize, timeout: Duration) -> Vec<u8> {
+            let (bytes, arrived) = &*self.0;
+            let guard = bytes.lock().unwrap();
+            let (guard, _) = arrived
+                .wait_timeout_while(guard, timeout, |b| b.len() < len)
+                .unwrap();
+            guard.clone()
+        }
+    }
+
+    impl Read for Sink {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let (bytes, arrived) = &*self.0;
+            bytes.lock().unwrap().extend_from_slice(buf);
+            arrived.notify_all();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Conn for Sink {
+        fn try_clone(&self) -> io::Result<Box<dyn Conn>> {
+            Ok(Box::new(self.clone()))
+        }
+        fn shutdown(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn data(len: usize) -> Frame {
+        Frame::Data {
+            ch: 1,
+            bytes: vec![0xab; len],
+        }
+    }
+
+    fn encoded_len(frames: &[Frame]) -> usize {
+        frames.iter().map(|f| f.encode().unwrap().len()).sum()
+    }
+
+    /// Starts a sender whose clock never fires within the test and queues
+    /// `frames`. Returns the frames of the first record it writes (none if
+    /// it wrote nothing in time) and how often it woke.
+    fn first_record(record_plaintext: usize, frames: &[Frame]) -> (Vec<Frame>, usize) {
+        let policy = Policy {
+            window: 1 << 20,
+            collection_delay: CLOCK,
+            send_interval: CLOCK,
+            record_plaintext,
+            rekey_after_bytes: usize::MAX,
+        };
+        let sink = Sink::default();
+        let shared = Arc::new(Shared::new(Box::new(sink.clone()), policy));
+        let sender = {
+            let shared = Arc::clone(&shared);
+            let conn = Box::new(sink.clone());
+            thread::spawn(move || run(shared, conn, CipherState::new(Cipher::ChaChaPoly, &KEY)))
+        };
+        {
+            let mut state = shared.lock();
+            for frame in frames {
+                shared.enqueue(&mut state, frame).unwrap();
+            }
+        }
+
+        let mut record = Vec::new();
+        let written = sink.wait_for(LENGTH_PREFIX_SIZE, PROMPTLY);
+        if written.len() >= LENGTH_PREFIX_SIZE {
+            let prefix = written[..LENGTH_PREFIX_SIZE].try_into().unwrap();
+            let len = u32::from_be_bytes(prefix) as usize;
+            let written = sink.wait_for(LENGTH_PREFIX_SIZE + len, PROMPTLY);
+            let plaintext = CipherState::new(Cipher::ChaChaPoly, &KEY)
+                .decrypt(&[], &written[LENGTH_PREFIX_SIZE..][..len])
+                .unwrap();
+            record = batch::decode(&plaintext).unwrap();
+        }
+        // Give a spinning sender time to show itself.
+        thread::sleep(Duration::from_millis(200));
+        let wakeups = shared.lock().sender_wakeups;
+        shared.fail(Error::Closed);
+        sender.join().unwrap();
+        (record, wakeups)
+    }
+
+    #[test]
+    fn a_frame_exactly_filling_the_record_is_sent_at_once() {
+        let frames = [data(100)];
+        let (record, wakeups) = first_record(ARRAY_HEADER_MAX + encoded_len(&frames), &frames);
+        assert_eq!(record, frames);
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    #[test]
+    fn frames_exactly_filling_the_record_are_sent_at_once() {
+        let frames = [data(10), data(20), data(30)];
+        let (record, wakeups) = first_record(ARRAY_HEADER_MAX + encoded_len(&frames), &frames);
+        assert_eq!(record, frames);
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    #[test]
+    fn a_frame_larger_than_the_record_is_sent_at_once() {
+        let frames = [data(100)];
+        let (record, wakeups) = first_record(50, &frames);
+        assert_eq!(record, frames);
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    #[test]
+    fn frames_under_the_record_wait_for_the_clock() {
+        let frames = [data(100)];
+        let (record, wakeups) = first_record(ARRAY_HEADER_MAX + encoded_len(&frames) + 1, &frames);
+        assert!(record.is_empty(), "sent before the clock");
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    #[test]
+    fn an_idle_sender_with_a_tiny_record_does_not_spin() {
+        let (record, wakeups) = first_record(0, &[]);
+        assert!(record.is_empty());
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
     }
 }

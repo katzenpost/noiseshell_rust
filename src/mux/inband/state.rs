@@ -40,6 +40,10 @@ pub(super) struct State {
     pub(super) flushes_done: u64,
     /// Pongs received, so a ping can wait for the next one.
     pub(super) pongs: u64,
+    /// How often the sending thread looked for work, so tests can tell a
+    /// waiting sender from a spinning one.
+    #[cfg(test)]
+    pub(super) sender_wakeups: usize,
 }
 
 /// One channel, from this side's point of view.
@@ -222,6 +226,8 @@ impl State {
             flush_requests: 0,
             flushes_done: 0,
             pongs: 0,
+            #[cfg(test)]
+            sender_wakeups: 0,
         }
     }
 
