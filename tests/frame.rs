@@ -12,35 +12,138 @@ fn params() -> Vec<u8> {
 /// The frames `interop/go/framevectors` encodes, by vector name.
 fn go_frames() -> Vec<(&'static str, Frame)> {
     vec![
-        ("open", Frame::Open { ch: 1, channel_type: "session".into(), window: 2 << 20, params: params() }),
-        ("open_no_params", Frame::Open { ch: 70000, channel_type: "file".into(), window: 65536, params: vec![] }),
-        ("open_ok", Frame::OpenOk { ch: 1, peer_ch: 7, window: 2 << 20 }),
-        ("open_err", Frame::OpenErr { ch: 1, code: 2, message: "no".into() }),
-        ("data", Frame::Data { ch: 1, bytes: b"hello".to_vec() }),
-        ("data_empty", Frame::Data { ch: 1, bytes: vec![] }),
-        ("stderr", Frame::Stderr { ch: 1, bytes: b"warn".to_vec() }),
-        ("credit", Frame::Credit { ch: 1, bytes: 32768 }),
+        (
+            "open",
+            Frame::Open {
+                ch: 1,
+                channel_type: "session".into(),
+                window: 2 << 20,
+                params: params(),
+            },
+        ),
+        (
+            "open_no_params",
+            Frame::Open {
+                ch: 70000,
+                channel_type: "file".into(),
+                window: 65536,
+                params: vec![],
+            },
+        ),
+        (
+            "open_ok",
+            Frame::OpenOk {
+                ch: 1,
+                peer_ch: 7,
+                window: 2 << 20,
+            },
+        ),
+        (
+            "open_err",
+            Frame::OpenErr {
+                ch: 1,
+                code: 2,
+                message: "no".into(),
+            },
+        ),
+        (
+            "data",
+            Frame::Data {
+                ch: 1,
+                bytes: b"hello".to_vec(),
+            },
+        ),
+        (
+            "data_empty",
+            Frame::Data {
+                ch: 1,
+                bytes: vec![],
+            },
+        ),
+        (
+            "stderr",
+            Frame::Stderr {
+                ch: 1,
+                bytes: b"warn".to_vec(),
+            },
+        ),
+        (
+            "credit",
+            Frame::Credit {
+                ch: 1,
+                bytes: 32768,
+            },
+        ),
         ("eof", Frame::Eof { ch: 1 }),
         ("eor", Frame::Eor { ch: 1 }),
         ("close", Frame::Close { ch: u32::MAX }),
-        ("request", Frame::Request { ch: 1, id: 9, kind: "exec".into(), params: params() }),
-        ("reply", Frame::Reply { ch: 1, id: 9, ok: true, params: vec![] }),
-        ("reply_params", Frame::Reply { ch: 1, id: 10, ok: false, params: params() }),
-        ("global", Frame::Global { id: 3, kind: "keepalive".into(), params: vec![] }),
-        ("global_reply", Frame::GlobalReply { id: 3, ok: false, params: params() }),
+        (
+            "request",
+            Frame::Request {
+                ch: 1,
+                id: 9,
+                kind: "exec".into(),
+                params: params(),
+            },
+        ),
+        (
+            "reply",
+            Frame::Reply {
+                ch: 1,
+                id: 9,
+                ok: true,
+                params: vec![],
+            },
+        ),
+        (
+            "reply_params",
+            Frame::Reply {
+                ch: 1,
+                id: 10,
+                ok: false,
+                params: params(),
+            },
+        ),
+        (
+            "global",
+            Frame::Global {
+                id: 3,
+                kind: "keepalive".into(),
+                params: vec![],
+            },
+        ),
+        (
+            "global_reply",
+            Frame::GlobalReply {
+                id: 3,
+                ok: false,
+                params: params(),
+            },
+        ),
         ("rekey", Frame::Rekey),
         ("ping", Frame::Ping),
         ("pong", Frame::Pong),
-        ("echo_ack", Frame::EchoAck { ch: 1, input_seq: 1 << 40 }),
+        (
+            "echo_ack",
+            Frame::EchoAck {
+                ch: 1,
+                input_seq: 1 << 40,
+            },
+        ),
     ]
 }
 
 #[test]
 fn encodings_match_go_byte_for_byte() {
-    let vectors: serde_json::Value = serde_json::from_str(&common::testdata("frames.json")).unwrap();
+    let vectors: serde_json::Value =
+        serde_json::from_str(&common::testdata("frames.json")).unwrap();
     for (name, frame) in go_frames() {
         let want = common::named_hex(&vectors["frames"], name);
-        assert_eq!(hex::encode(frame.encode().unwrap()), hex::encode(&want), "{name}");
+        assert_eq!(
+            hex::encode(frame.encode().unwrap()),
+            hex::encode(&want),
+            "{name}"
+        );
         assert_eq!(Frame::decode(&want).unwrap(), frame, "{name}");
     }
 }
@@ -85,17 +188,40 @@ fn strict_decoding_rejects() {
 #[test]
 fn absent_and_null_fields_are_zero_as_in_go() {
     let open = Frame::decode(&common::hex("a2000101a0")).unwrap();
-    assert_eq!(open, Frame::Open { ch: 0, channel_type: String::new(), window: 0, params: vec![] });
+    assert_eq!(
+        open,
+        Frame::Open {
+            ch: 0,
+            channel_type: String::new(),
+            window: 0,
+            params: vec![]
+        }
+    );
     let data = Frame::decode(&common::hex("a2000401a2000101f6")).unwrap();
-    assert_eq!(data, Frame::Data { ch: 1, bytes: vec![] });
+    assert_eq!(
+        data,
+        Frame::Data {
+            ch: 1,
+            bytes: vec![]
+        }
+    );
 }
 
 #[test]
 fn size_limits() {
-    assert!(matches!(Frame::decode(&vec![0; MAX_FRAME_SIZE + 1]), Err(Error::TooLarge)));
-    let too_big = Frame::Data { ch: 1, bytes: vec![0; MAX_PAYLOAD + 1] };
+    assert!(matches!(
+        Frame::decode(&vec![0; MAX_FRAME_SIZE + 1]),
+        Err(Error::TooLarge)
+    ));
+    let too_big = Frame::Data {
+        ch: 1,
+        bytes: vec![0; MAX_PAYLOAD + 1],
+    };
     assert!(matches!(too_big.encode(), Err(Error::Payload)));
-    let full = Frame::Data { ch: 1, bytes: vec![0; MAX_PAYLOAD] };
+    let full = Frame::Data {
+        ch: 1,
+        bytes: vec![0; MAX_PAYLOAD],
+    };
     let encoded = full.encode().unwrap();
     assert!(encoded.len() <= MAX_FRAME_SIZE);
     assert_eq!(Frame::decode(&encoded).unwrap(), full);

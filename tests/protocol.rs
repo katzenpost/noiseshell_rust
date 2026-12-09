@@ -58,8 +58,16 @@ fn validation_errors_name_the_problem() {
     let cases: [(&str, fn(&mut Instance), &str); 8] = [
         ("unknown kind", |i| i.kind = "tls".into(), "noise"),
         ("pqnoise without kem", |i| i.kem.clear(), "requires kem"),
-        ("pqnoise with nike", |i| i.nike = "x25519".into(), "does not take nike"),
-        ("unknown kem lists valid", |i| i.kem = "RSA".into(), "MLKEM768-X25519"),
+        (
+            "pqnoise with nike",
+            |i| i.nike = "x25519".into(),
+            "does not take nike",
+        ),
+        (
+            "unknown kem lists valid",
+            |i| i.kem = "RSA".into(),
+            "MLKEM768-X25519",
+        ),
         (
             "noise without nike",
             |i| {

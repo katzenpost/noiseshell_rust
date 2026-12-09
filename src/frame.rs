@@ -393,11 +393,23 @@ impl Frame {
                 window,
                 params,
             } => (
-                vec![(0, uint32(*ch)), (1, text(channel_type)), (2, uint32(*window))],
+                vec![
+                    (0, uint32(*ch)),
+                    (1, text(channel_type)),
+                    (2, uint32(*window)),
+                ],
                 Some((3, params)),
             ),
-            Frame::OpenOk { ch, peer_ch, window } => (
-                vec![(0, uint32(*ch)), (1, uint32(*peer_ch)), (2, uint32(*window))],
+            Frame::OpenOk {
+                ch,
+                peer_ch,
+                window,
+            } => (
+                vec![
+                    (0, uint32(*ch)),
+                    (1, uint32(*peer_ch)),
+                    (2, uint32(*window)),
+                ],
                 None,
             ),
             Frame::OpenErr { ch, code, message } => (
@@ -428,9 +440,10 @@ impl Frame {
             Frame::Global { id, kind, params } => {
                 (vec![(0, uint32(*id)), (1, text(kind))], Some((2, params)))
             }
-            Frame::GlobalReply { id, ok, params } => {
-                (vec![(0, uint32(*id)), (1, Value::Bool(*ok))], Some((2, params)))
-            }
+            Frame::GlobalReply { id, ok, params } => (
+                vec![(0, uint32(*id)), (1, Value::Bool(*ok))],
+                Some((2, params)),
+            ),
             Frame::Rekey | Frame::Ping | Frame::Pong => (vec![], None),
             Frame::EchoAck { ch, input_seq } => {
                 (vec![(0, uint32(*ch)), (1, uint(*input_seq))], None)
@@ -446,7 +459,9 @@ impl Frame {
 
     fn check_payload(&self) -> Result<(), Error> {
         match self {
-            Frame::Data { bytes, .. } | Frame::Stderr { bytes, .. } if bytes.len() > MAX_PAYLOAD => {
+            Frame::Data { bytes, .. } | Frame::Stderr { bytes, .. }
+                if bytes.len() > MAX_PAYLOAD =>
+            {
                 Err(Error::Payload)
             }
             _ => Ok(()),

@@ -20,5 +20,7 @@
 pub mod cbor;
 pub mod channel;
 pub mod frame;
+pub mod keyfile;
 pub mod protocol;
+mod random;
 pub mod schemes;

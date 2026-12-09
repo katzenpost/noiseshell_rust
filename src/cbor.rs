@@ -221,9 +221,17 @@ impl<'b> Reader<'b> {
         match self.decoder.datatype().map_err(malformed)? {
             Type::Array => {}
             Type::ArrayIndef => return Err(Error::Indefinite),
-            other => return Err(Error::Malformed(format!("expected an array, found {other}"))),
+            other => {
+                return Err(Error::Malformed(format!(
+                    "expected an array, found {other}"
+                )));
+            }
         }
-        let len = self.decoder.array().map_err(malformed)?.ok_or(Error::Indefinite)?;
+        let len = self
+            .decoder
+            .array()
+            .map_err(malformed)?
+            .ok_or(Error::Indefinite)?;
         if len > max_len {
             return Err(Error::TooLong("array", max_len));
         }
@@ -291,7 +299,11 @@ impl<'b> Reader<'b> {
 
     fn map_at(&mut self, limits: &Limits, depth: usize) -> Result<Value, Error> {
         check_depth(limits, depth)?;
-        let len = self.decoder.map().map_err(malformed)?.ok_or(Error::Indefinite)?;
+        let len = self
+            .decoder
+            .map()
+            .map_err(malformed)?
+            .ok_or(Error::Indefinite)?;
         if len > limits.max_map_pairs {
             return Err(Error::TooLong("map", limits.max_map_pairs));
         }
@@ -410,7 +422,10 @@ impl IntMap {
     /// Takes a field of any type as its encoding; absent is empty.
     #[must_use]
     pub fn raw(&mut self, key: u64) -> Vec<u8> {
-        self.fields.remove(&key).map(|v| encode(&v)).unwrap_or_default()
+        self.fields
+            .remove(&key)
+            .map(|v| encode(&v))
+            .unwrap_or_default()
     }
 }
 
@@ -516,7 +531,9 @@ fn wrong(field: &str, expected: &'static str) -> Error {
 fn to_u64(field: &str, value: Option<Value>) -> Result<u64, Error> {
     match value {
         None | Some(Value::Null) => Ok(0),
-        Some(Value::Integer(n)) => u64::try_from(n).map_err(|_| Error::OutOfRange(field.to_string())),
+        Some(Value::Integer(n)) => {
+            u64::try_from(n).map_err(|_| Error::OutOfRange(field.to_string()))
+        }
         Some(_) => Err(wrong(field, "unsigned integer")),
     }
 }
@@ -554,10 +571,7 @@ mod tests {
     use super::*;
 
     fn hex(value: &Value) -> String {
-        encode(value)
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect()
+        encode(value).iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[test]
@@ -596,16 +610,16 @@ mod tests {
     #[test]
     fn decoding_is_strict() {
         let rejects = [
-            "5f4100ff",       // indefinite byte string
-            "9fff",           // indefinite array
-            "c100",           // tag
-            "f93c00",         // half float
-            "f7",             // undefined
-            "a2000000",       // duplicate key 0
-            "a20000180000",   // duplicate key 0, second in two-byte form
-            "6",              // not even a byte
-            "61",             // truncated text
-            "0000",           // trailing data
+            "5f4100ff",     // indefinite byte string
+            "9fff",         // indefinite array
+            "c100",         // tag
+            "f93c00",       // half float
+            "f7",           // undefined
+            "a2000000",     // duplicate key 0
+            "a20000180000", // duplicate key 0, second in two-byte form
+            "6",            // not even a byte
+            "61",           // truncated text
+            "0000",         // trailing data
         ];
         for h in rejects {
             let bytes: Vec<u8> = (0..h.len() / 2)

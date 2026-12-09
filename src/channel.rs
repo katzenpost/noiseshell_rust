@@ -279,7 +279,9 @@ fn decode_body(kind: &str, params: &[u8]) -> Result<Body, cbor::Error> {
             value: f.text(1)?,
         }),
         REQUEST_SHELL => Body::Shell(Shell),
-        REQUEST_EXEC => Body::Exec(Exec { command: f.text(0)? }),
+        REQUEST_EXEC => Body::Exec(Exec {
+            command: f.text(0)?,
+        }),
         REQUEST_SUBSYSTEM => Body::Subsystem(Subsystem { name: f.text(0)? }),
         REQUEST_WINCH => Body::Winch(Winch {
             cols: f.u32(0)?,
