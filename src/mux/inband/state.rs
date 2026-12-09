@@ -117,17 +117,7 @@ pub(super) enum Stream {
 impl Shared {
     pub(super) fn new(conn: Box<dyn Conn>, policy: Policy) -> Shared {
         Shared {
-            state: Mutex::new(State {
-                pending: VecDeque::new(),
-                pending_bytes: 0,
-                channels: HashMap::new(),
-                next_id: 0,
-                incoming: VecDeque::new(),
-                closed: None,
-                flush_requests: 0,
-                flushes_done: 0,
-                pongs: 0,
-            }),
+            state: Mutex::new(State::new()),
             changed: Condvar::new(),
             send_clock: Condvar::new(),
             max_data: policy.max_data(),
@@ -194,11 +184,9 @@ impl Shared {
         self.send_clock.notify_one();
     }
 
-    /// Encodes a frame onto the pending queue and wakes the sending thread.
+    /// Queues a frame for the sending thread and wakes it.
     pub(super) fn enqueue(&self, state: &mut State, frame: &Frame) -> Result<(), Error> {
-        let encoded = frame.encode().map_err(|e| Error::Protocol(e.to_string()))?;
-        state.pending_bytes += encoded.len();
-        state.pending.push_back(encoded);
+        state.enqueue(frame)?;
         self.send_clock.notify_one();
         Ok(())
     }
@@ -219,10 +207,36 @@ impl Shared {
         self.send_clock.notify_all();
         let _ = self.conn.shutdown();
     }
+}
 
-    /// Applies one frame from the peer.
-    pub(super) fn dispatch(&self, state: &mut State, frame: Frame) -> Result<(), Error> {
-        let window = self.policy.window;
+impl State {
+    /// The state of a connection with no channels yet.
+    pub(super) fn new() -> State {
+        State {
+            pending: VecDeque::new(),
+            pending_bytes: 0,
+            channels: HashMap::new(),
+            next_id: 0,
+            incoming: VecDeque::new(),
+            closed: None,
+            flush_requests: 0,
+            flushes_done: 0,
+            pongs: 0,
+        }
+    }
+
+    /// Encodes a frame onto the pending queue for the sending thread.
+    pub(super) fn enqueue(&mut self, frame: &Frame) -> Result<(), Error> {
+        let encoded = frame.encode().map_err(|e| Error::Protocol(e.to_string()))?;
+        self.pending_bytes += encoded.len();
+        self.pending.push_back(encoded);
+        Ok(())
+    }
+
+    /// Applies one frame from the peer: updates the channels and queues any
+    /// answer on `pending`. It does no I/O and takes no lock, so a sequence
+    /// of frames can be checked without a connection.
+    pub(super) fn dispatch(&mut self, frame: Frame, window: u32) -> Result<(), Error> {
         match frame {
             Frame::Open {
                 ch,
@@ -230,15 +244,15 @@ impl Shared {
                 window: peer_window,
                 params,
             } => {
-                if state.incoming.len() >= INCOMING_QUEUE {
+                if self.incoming.len() >= INCOMING_QUEUE {
                     let refusal = Frame::OpenErr {
                         ch,
                         code: OPEN_ERR_RESOURCE,
                         message: "too many pending opens".to_string(),
                     };
-                    return self.enqueue(state, &refusal);
+                    return self.enqueue(&refusal);
                 }
-                state.incoming.push_back(IncomingOpen {
+                self.incoming.push_back(IncomingOpen {
                     peer_id: ch,
                     channel_type,
                     window: peer_window,
@@ -250,49 +264,49 @@ impl Shared {
                 peer_ch,
                 window: peer_window,
             } => {
-                let channel = state.channel_being_opened(ch)?;
+                let channel = self.channel_being_opened(ch)?;
                 channel.set_peer(peer_ch, peer_window);
                 channel.open = OpenState::Open;
                 if channel.local_closed {
                     // The open was abandoned: close it and wait for the
                     // peer's close.
-                    return self.enqueue(state, &Frame::Close { ch: peer_ch });
+                    return self.enqueue(&Frame::Close { ch: peer_ch });
                 }
             }
             Frame::OpenErr { ch, code, message } => {
-                let channel = state.channel_being_opened(ch)?;
+                let channel = self.channel_being_opened(ch)?;
                 if channel.local_closed {
-                    state.channels.remove(&ch);
+                    self.channels.remove(&ch);
                 } else {
                     channel.open = OpenState::Refused { code, message };
                 }
             }
             Frame::Data { ch, bytes } => {
-                let credit = state
+                let credit = self
                     .peer_channel(ch)?
                     .receive(Stream::Data, &bytes, window)?;
-                self.enqueue_credit(state, credit)?;
+                self.enqueue_credit(credit)?;
             }
             Frame::Stderr { ch, bytes } => {
-                let credit = state
+                let credit = self
                     .peer_channel(ch)?
                     .receive(Stream::Stderr, &bytes, window)?;
-                self.enqueue_credit(state, credit)?;
+                self.enqueue_credit(credit)?;
             }
-            Frame::Credit { ch, bytes } => state.peer_channel(ch)?.add_credit(bytes)?,
-            Frame::Eof { ch } => state.peer_channel(ch)?.peer_eof = true,
-            Frame::Eor { ch } => state.peer_channel(ch)?.peer_eor = true,
+            Frame::Credit { ch, bytes } => self.peer_channel(ch)?.add_credit(bytes)?,
+            Frame::Eof { ch } => self.peer_channel(ch)?.peer_eof = true,
+            Frame::Eor { ch } => self.peer_channel(ch)?.peer_eor = true,
             Frame::Close { ch } => {
-                let channel = state.peer_channel(ch)?;
+                let channel = self.peer_channel(ch)?;
                 channel.peer_closed = true;
                 let answer = (!channel.local_closed).then_some(Frame::Close {
                     ch: channel.peer_id,
                 });
                 channel.local_closed = true;
                 channel.fail();
-                state.forget_if_finished(ch);
+                self.forget_if_finished(ch);
                 if let Some(answer) = answer {
-                    self.enqueue(state, &answer)?;
+                    self.enqueue(&answer)?;
                 }
             }
             Frame::Request {
@@ -301,7 +315,7 @@ impl Shared {
                 kind,
                 params,
             } => {
-                let channel = state.peer_channel(ch)?;
+                let channel = self.peer_channel(ch)?;
                 if channel.local_closed || channel.failed {
                     // Nothing follows our close; the request dies with it.
                     return Ok(());
@@ -313,12 +327,12 @@ impl Shared {
                         ok: false,
                         params: Vec::new(),
                     };
-                    return self.enqueue(state, &refusal);
+                    return self.enqueue(&refusal);
                 }
                 channel.requests.push_back(PeerRequest { id, kind, params });
             }
             Frame::Reply { ch, id, ok, params } => {
-                state.peer_channel(ch)?.take_reply(id, ok, params)?;
+                self.peer_channel(ch)?.take_reply(id, ok, params)?;
             }
             Frame::Global { id, .. } => {
                 // No global requests are defined in v1.
@@ -327,10 +341,10 @@ impl Shared {
                     ok: false,
                     params: Vec::new(),
                 };
-                self.enqueue(state, &refusal)?;
+                self.enqueue(&refusal)?;
             }
-            Frame::Ping => self.enqueue(state, &Frame::Pong)?,
-            Frame::Pong => state.pongs += 1,
+            Frame::Ping => self.enqueue(&Frame::Pong)?,
+            Frame::Pong => self.pongs += 1,
             // The receiving thread rekeys after the record; none are
             // outstanding; echo_ack is phase 5.
             Frame::Rekey | Frame::GlobalReply { .. } | Frame::EchoAck { .. } => {}
@@ -338,15 +352,13 @@ impl Shared {
         Ok(())
     }
 
-    fn enqueue_credit(&self, state: &mut State, credit: Option<Frame>) -> Result<(), Error> {
+    fn enqueue_credit(&mut self, credit: Option<Frame>) -> Result<(), Error> {
         match credit {
-            Some(frame) => self.enqueue(state, &frame),
+            Some(frame) => self.enqueue(&frame),
             None => Ok(()),
         }
     }
-}
 
-impl State {
     /// Returns the close reason once the connection has ended.
     pub(super) fn check_open(&self) -> Result<(), Error> {
         match &self.closed {
@@ -519,5 +531,116 @@ impl ChannelState {
             None if self.local_closed => Ok(()),
             _ => Err(Error::Protocol(format!("reply to unknown request {id}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const WINDOW: u32 = 1024;
+
+    /// Applies the peer's frames and returns what this side queued.
+    fn answers(state: &mut State, frames: Vec<Frame>) -> Result<Vec<Frame>, Error> {
+        for frame in frames {
+            state.dispatch(frame, WINDOW)?;
+        }
+        let sent = state
+            .pending
+            .drain(..)
+            .map(|b| Frame::decode(&b).unwrap())
+            .collect();
+        state.pending_bytes = 0;
+        Ok(sent)
+    }
+
+    #[test]
+    fn connection_frames() {
+        let mut state = State::new();
+        let sent = answers(
+            &mut state,
+            vec![
+                Frame::Ping,
+                Frame::Global {
+                    id: 4,
+                    kind: "x".into(),
+                    params: vec![],
+                },
+            ],
+        );
+        assert_eq!(
+            sent.unwrap(),
+            [
+                Frame::Pong,
+                Frame::GlobalReply {
+                    id: 4,
+                    ok: false,
+                    params: vec![]
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn a_channel_from_open_to_close() {
+        let mut state = State::new();
+        let id = state.add_channel(OpenState::Opening, WINDOW);
+        let opened = vec![
+            Frame::OpenOk {
+                ch: id,
+                peer_ch: 9,
+                window: 100,
+            },
+            Frame::Data {
+                ch: id,
+                bytes: vec![1; 600],
+            },
+            Frame::Credit { ch: id, bytes: 0 },
+        ];
+        assert!(answers(&mut state, opened).unwrap().is_empty());
+        let channel = &mut state.channels.get_mut(&id).unwrap();
+        assert_eq!(
+            (channel.peer_id, channel.send_window, channel.data.len()),
+            (9, 100, 600)
+        );
+
+        // Reading past half the window sends credit back.
+        let credit = channel.consume(600, WINDOW);
+        assert_eq!(credit, Some(Frame::Credit { ch: 9, bytes: 600 }));
+
+        let closed = answers(&mut state, vec![Frame::Close { ch: id }]).unwrap();
+        assert_eq!(closed, [Frame::Close { ch: 9 }]);
+    }
+
+    #[test]
+    fn violations() {
+        let mut state = State::new();
+        assert!(
+            answers(&mut state, vec![Frame::Eof { ch: 1 }]).is_err(),
+            "unknown channel"
+        );
+
+        let id = state.add_channel(OpenState::Open, WINDOW);
+        state.channels.get_mut(&id).unwrap().set_peer(9, 100);
+        let overrun = vec![Frame::Data {
+            ch: id,
+            bytes: vec![0; WINDOW as usize + 1],
+        }];
+        assert!(answers(&mut state, overrun).is_err(), "window overrun");
+
+        let id = state.add_channel(OpenState::Open, WINDOW);
+        state.channels.get_mut(&id).unwrap().set_peer(9, 100);
+        let credit = vec![Frame::Credit { ch: id, bytes: 1 }];
+        assert!(
+            answers(&mut state, credit).is_err(),
+            "credit beyond the window"
+        );
+        let reply = vec![Frame::Reply {
+            ch: id,
+            id: 5,
+            ok: true,
+            params: vec![],
+        }];
+        assert!(answers(&mut state, reply).is_err(), "reply to no request");
     }
 }

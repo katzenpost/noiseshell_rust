@@ -6,11 +6,16 @@
 //! channels. Each channel has a credit window per direction and `eof`,
 //! `eor` and `close` half-close frames.
 //!
-//! Two threads run per connection: the sender batches pending frames into
+//! The protocol itself is a sans-I/O state machine (`state::State`): a
+//! peer frame goes in, channel state changes and answer frames queue up, with
+//! no socket, thread or lock involved, so frame sequences can be tested on
+//! their own. Around it, two threads do the I/O and each owns one
+//! direction's cipher state outright: the sender batches queued frames into
 //! records on the send clock, so many small writes become one record, and
-//! the receiver decrypts records and dispatches their frames. Each owns one
-//! direction's cipher state. Everything else is one [`Mutex`]-guarded state
-//! that channel handles block on, as the Go implementation's goroutines do.
+//! the receiver decrypts records and feeds their frames to the state machine.
+//! Channel handles block on the state behind one [`Mutex`]; handles own
+//! their channel, so dropping one closes it, and accepting, rejecting or
+//! replying consumes the open or request it answers.
 //!
 //! [`Mutex`]: std::sync::Mutex
 

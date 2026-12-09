@@ -40,3 +40,11 @@ the wire for inputs Go produces.
   refused here; neither CLI writes one with the defaults.
 - Protocol files are written with TOML basic strings (`"..."`); Go writes
   literal strings (`'...'`). Both read both.
+
+## Internals
+
+The internals follow Rust rather than the Go code's structure; only the
+wire and on-disk behaviour and the test vectors are shared. The in-band
+mux's protocol logic is a sans-I/O state machine (`mux::inband::state`):
+frame-sequence vectors for channels and sessions, as noiseshell_go adds
+them to its testdata, can be fed to it directly.

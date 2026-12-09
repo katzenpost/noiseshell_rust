@@ -36,10 +36,11 @@ fn receive_record(
     let mut rekey = false;
     for frame in frames {
         rekey |= frame == Frame::Rekey;
-        shared.dispatch(&mut state, frame)?;
+        state.dispatch(frame, shared.policy.window)?;
     }
     drop(state);
     shared.notify();
+    shared.wake_sender();
     if rekey {
         cipher.rekey();
     }
