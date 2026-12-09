@@ -1,0 +1,90 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The noiseshell_go commit testdata/ comes from and the interop job runs
+  # against (testdata/README.md).
+  NOISESHELL_GO_COMMIT: b72e98b4bc793eac21a7fc97d5599a22f6a48d7fd83ba5defc7103603e50ce58
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --no-deps --lib
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Test
+        run: cargo test
+
+  freebsd:
+    name: freebsd
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and test in a FreeBSD VM
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: |
+            pkg install -y curl
+            curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --component rustfmt,clippy
+          run: |
+            set -e
+            . "$HOME/.cargo/env"
+            rustc --version
+            cargo fmt --check
+            cargo clippy --all-targets -- -D warnings
+            cargo test
+
+  interop:
+    name: interop with noiseshell_go
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check out noiseshell_go at the pinned commit
+        run: |
+          git clone https://github.com/katzenpost/noiseshell_go "$RUNNER_TEMP/noiseshell_go"
+          git -C "$RUNNER_TEMP/noiseshell_go" checkout "$NOISESHELL_GO_COMMIT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/noiseshell_go/go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test vectors match the Go implementation
+        run: interop/vectors.sh "$RUNNER_TEMP/noiseshell_go"
+      - name: Key and protocol files move both ways
+        run: interop/keyfile-interop.sh "$RUNNER_TEMP/noiseshell_go"
+      - name: Live handshakes and mux sessions, both roles
+        run: interop/session-interop.sh "$RUNNER_TEMP/noiseshell_go"

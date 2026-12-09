@@ -2,6 +2,11 @@
 name = "noisesh"
 version = "0.1.0"
 edition = "2024"
+license = "AGPL-3.0-only"
+description = "noisesh: a remote shell over a post-quantum Noise handshake (Rust implementation)"
+repository = "https://github.com/katzenpost/noiseshell_rust"
+readme = "README.md"
+publish = false
 
 [dependencies]
 aes-gcm = "0.11.1"
