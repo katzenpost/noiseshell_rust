@@ -16,7 +16,11 @@ use super::{
 ///
 /// Returns [`Error::Io`], with kind `AlreadyExists` if the file exists.
 pub fn save(path: &Path, file: &File) -> Result<(), Error> {
-    write_new(path, file.to_pem().as_bytes(), PRIVATE_FILE_MODE)
+    Ok(write_new(
+        path,
+        file.to_pem().as_bytes(),
+        PRIVATE_FILE_MODE,
+    )?)
 }
 
 /// Writes the header's public key beside `path` (`path` + [`PUBLIC_SUFFIX`])
@@ -57,12 +61,13 @@ pub fn load(path: &Path) -> Result<File, Error> {
     File::from_pem(&bytes)
 }
 
-/// Writes a new file with the given mode, creating its parent directories.
+/// Writes a new file with the given mode, creating its parent directories
+/// with [`DIR_MODE`]. An existing file is never overwritten.
 ///
 /// # Errors
 ///
 /// Returns an I/O error, with kind `AlreadyExists` if the file exists.
-pub(crate) fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), Error> {
+pub fn write_new(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         DirBuilder::new()
             .recursive(true)

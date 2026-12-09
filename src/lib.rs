@@ -20,6 +20,7 @@
 pub mod agent;
 pub mod cbor;
 pub mod channel;
+pub mod config;
 pub mod frame;
 pub mod keyfile;
 pub mod mux;

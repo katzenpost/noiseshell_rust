@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::{random, schemes};
 
 pub use file::{File, Header, Kdf};
-pub use io::{load, save, save_public};
+pub use io::{load, save, save_public, write_new};
 
 /// The PEM label of a private key file.
 pub const PEM_LABEL: &str = "NOISESH PRIVATE KEY";
