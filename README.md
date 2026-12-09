@@ -68,7 +68,9 @@ stricter or looser than Go.
 
 ## Status
 
-Pre-alpha, phase 1. Depends on hpqc's Rust port (crate `hpqc` 0.0.96, git
+Pre-alpha, phase 1. Unix only: Linux, FreeBSD and macOS are supported
+and tested in CI; other BSDs are best effort. Windows is not supported,
+and the crate refuses to compile on non-Unix targets. Depends on hpqc's Rust port (crate `hpqc` 0.0.96, git
 pinned), which lacks some schemes hpqc Go has (HQC, sntrup, FrodoKEM,
 X-Wing, Kyber, hedged ML-KEM, most CTIDH variants; see `src/schemes.rs`);
 protocol validation names them as Go-only.

@@ -16,6 +16,15 @@
 //!   per-stream keys.
 //! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
 //! - [`mux`]: channels over one Noise stream (the in-band multiplexer).
+//!
+//! noisesh runs on Unix only (Linux, FreeBSD, macOS; other BSDs best
+//! effort): key files, sockets and `--passphrase-fd` use Unix interfaces.
+
+#[cfg(not(unix))]
+compile_error!(
+    "noisesh supports Unix only (Linux, FreeBSD, macOS; other BSDs best effort); \
+     Windows and other non-Unix targets are not supported"
+);
 
 pub mod agent;
 pub mod cbor;
