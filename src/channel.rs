@@ -2,10 +2,13 @@
 //! typed CBOR bodies of session requests (spec section 4), and the registry
 //! that routes a peer's open to the code for its type.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use crate::cbor::{self, IntMap, Value};
 use crate::frame::{self, Params};
+use crate::mux::inband::Incoming;
+use crate::mux::{self, OPEN_ERR_REFUSED, OPEN_ERR_UNKNOWN_TYPE};
 
 /// An interactive or command session.
 pub const TYPE_SESSION: &str = "session";
@@ -48,6 +51,9 @@ pub const REQUESTS: [&str; 9] = [
     REQUEST_EXIT_SIGNAL,
 ];
 
+/// The `open_err` message of a channel type that a later phase implements.
+const NOT_IMPLEMENTED: &str = "channel type not implemented in this phase";
+
 /// How long after a keystroke reaches the PTY the server sends `echo_ack`.
 pub const ECHO_ACK_DELAY: Duration = Duration::from_millis(50);
 
@@ -65,6 +71,15 @@ pub enum Error {
         /// What was wrong.
         source: cbor::Error,
     },
+    /// A peer opened a channel type no opener is registered for.
+    #[error("channel: unknown channel type {0:?}")]
+    UnknownType(String),
+    /// A peer opened a channel type that a later phase implements.
+    #[error("channel: type not implemented in this phase: {0}")]
+    NotImplemented(String),
+    /// Accepting or rejecting the open failed.
+    #[error(transparent)]
+    Mux(#[from] mux::Error),
 }
 
 /// The typed params of one session request kind.
@@ -312,4 +327,60 @@ fn push_nonzero(fields: &mut Vec<(u64, Value)>, key: u64, n: u32) {
     if n != 0 {
         fields.push((key, uint(n)));
     }
+}
+
+/// Handles a peer's open of one channel type: accepts or rejects it and
+/// runs the channel.
+pub type Opener = Box<dyn Fn(Incoming) -> Result<(), Error> + Send + Sync>;
+
+/// Routes each peer open to the opener for its channel type.
+pub struct Registry {
+    openers: HashMap<String, Opener>,
+}
+
+impl Default for Registry {
+    /// The v1 types that exist so far: `session` and `file`, as stubs that
+    /// refuse until phases 2 and 4.
+    fn default() -> Registry {
+        let mut registry = Registry {
+            openers: HashMap::new(),
+        };
+        registry.register(TYPE_SESSION, Box::new(not_implemented));
+        registry.register(TYPE_FILE, Box::new(not_implemented));
+        registry
+    }
+}
+
+impl Registry {
+    /// Registers (or replaces) the opener of a channel type.
+    pub fn register(&mut self, channel_type: &str, opener: Opener) {
+        self.openers.insert(channel_type.to_string(), opener);
+    }
+
+    /// Routes one peer open. An unknown type is rejected with
+    /// [`OPEN_ERR_UNKNOWN_TYPE`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownType`] for an unknown type and the opener's
+    /// error otherwise.
+    pub fn serve(&self, incoming: Incoming) -> Result<(), Error> {
+        let channel_type = incoming.channel_type().to_string();
+        match self.openers.get(&channel_type) {
+            Some(opener) => opener(incoming),
+            None => {
+                incoming.reject(
+                    OPEN_ERR_UNKNOWN_TYPE,
+                    &format!("unknown channel type {channel_type}"),
+                )?;
+                Err(Error::UnknownType(channel_type))
+            }
+        }
+    }
+}
+
+fn not_implemented(incoming: Incoming) -> Result<(), Error> {
+    let channel_type = incoming.channel_type().to_string();
+    incoming.reject(OPEN_ERR_REFUSED, NOT_IMPLEMENTED)?;
+    Err(Error::NotImplemented(channel_type))
 }

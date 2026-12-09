@@ -72,6 +72,13 @@ impl Session {
         }
     }
 
+    /// Gives up the session for its stream-0 cipher states, send first, as
+    /// a record layer that owns them does.
+    #[must_use]
+    pub fn into_cipher_states(self) -> (CipherState, CipherState) {
+        (self.send, self.recv)
+    }
+
     /// The Split keys: k1 (initiator to responder) and k2 (responder to
     /// initiator).
     #[must_use]
