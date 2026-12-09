@@ -1,0 +1,139 @@
+//! `noisesh-keygen key`: new, pub, passwd and fingerprint.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use noisesh::config;
+use noisesh::keyfile::{self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind};
+
+use crate::cli::{KdfArgs, KeyNewArgs, KeyPasswdArgs, NewPassphraseArgs, PassphraseArgs};
+use crate::passphrase::Source;
+use crate::{Error, file_error};
+
+const PROMPT: &str = "Enter passphrase: ";
+const PROMPT_OLD: &str = "Enter old passphrase: ";
+const PROMPT_NEW: &str = "Enter new passphrase: ";
+/// The file name prefix of a key in the keys directory: `id_<scheme>`.
+const DEFAULT_KEY_PREFIX: &str = "id_";
+
+/// `key new`.
+pub fn new(args: &KeyNewArgs, out: &mut impl Write) -> Result<(), Error> {
+    if args.kind.is_empty() || args.scheme.is_empty() {
+        return Err(Error::KindAndSchemeRequired);
+    }
+    let kind = KeyKind::from_name(&args.kind).ok_or_else(|| {
+        keyfile::Error::Format(format!("unknown kind {:?} (want kem or nike)", args.kind))
+    })?;
+    let mut key = Key::generate(kind, &args.scheme)?;
+    key.comment.clone_from(&args.comment);
+    let path = match &args.out {
+        Some(path) => path.clone(),
+        None => default_key_path(&key.scheme)?,
+    };
+    let passphrase = current_passphrase(&args.passphrase).read(true, PROMPT)?;
+    let file = key.encrypt(&passphrase, kdf_params(&args.kdf))?;
+    keyfile::save(&path, &file)?;
+    let public_path = keyfile::save_public(&path, &file.header)?;
+    writeln!(
+        out,
+        "private key: {}\npublic key:  {}\nfingerprint: {} {}",
+        path.display(),
+        public_path.display(),
+        file.header.fingerprint(),
+        file.header.scheme
+    )?;
+    Ok(())
+}
+
+/// `key pub`.
+pub fn public(path: &Path, out: &mut impl Write) -> Result<(), Error> {
+    let file = keyfile::load(path)?;
+    out.write_all(file.header.public_pem()?.as_bytes())?;
+    Ok(())
+}
+
+/// `key fingerprint`: of a private key file, or else of a public one.
+pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
+    let bytes = fs::read(path).map_err(|e| file_error(path, e))?;
+    if let Ok(file) = keyfile::File::from_pem(&bytes) {
+        let header = &file.header;
+        let mut line = format!("{} {}", header.fingerprint(), header.scheme);
+        if !header.comment.is_empty() {
+            line = format!("{line} {}", header.comment);
+        }
+        writeln!(out, "{line}")?;
+        return Ok(());
+    }
+    let readings = keyfile::parse_public_pem_any_kind(&bytes)?;
+    let public = &readings[0];
+    let mut line = format!(
+        "{} {}",
+        keyfile::fingerprint(&public.scheme, &public.public),
+        public.scheme
+    );
+    if readings.len() > 1 {
+        // The fingerprint is the same either way; the kind is not known.
+        line = format!("{line} ({AMBIGUOUS})");
+    }
+    writeln!(out, "{line}")?;
+    Ok(())
+}
+
+/// `key passwd`: re-encrypts under a new passphrase with a fresh salt,
+/// written beside the file and renamed over it so a crash leaves one valid
+/// file.
+pub fn passwd(args: &KeyPasswdArgs, out: &mut impl Write) -> Result<(), Error> {
+    let path = &args.keyfile;
+    let file = keyfile::load(path)?;
+    let old = current_passphrase(&args.passphrase).read(false, PROMPT_OLD)?;
+    let key = file.decrypt(&old)?;
+    let new = new_passphrase(&args.new_passphrase).read(true, PROMPT_NEW)?;
+    let changed = key.encrypt(&new, kdf_params(&args.kdf))?;
+
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    let temporary = PathBuf::from(temporary);
+    keyfile::save(&temporary, &changed)?;
+    if let Err(e) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(file_error(path, e));
+    }
+    writeln!(out, "passphrase changed: {}", path.display())?;
+    Ok(())
+}
+
+fn kdf_params(args: &KdfArgs) -> KdfParams {
+    KdfParams {
+        time: args.kdf_time,
+        memory_kib: args.kdf_memory,
+        threads: DEFAULT_ARGON2_THREADS,
+    }
+}
+
+fn default_key_path(scheme: &str) -> Result<PathBuf, Error> {
+    let name = format!("{DEFAULT_KEY_PREFIX}{}", scheme.to_lowercase());
+    Ok(config::data_dir()?.join(config::KEYS_DIR).join(name))
+}
+
+fn current_passphrase(args: &PassphraseArgs) -> Source<'_> {
+    Source {
+        file: args.passphrase_file.as_deref(),
+        fd: args.passphrase_fd,
+        none: args.no_passphrase,
+        file_flag: "passphrase-file",
+        fd_flag: "passphrase-fd",
+        none_flag: "no-passphrase",
+    }
+}
+
+fn new_passphrase(args: &NewPassphraseArgs) -> Source<'_> {
+    Source {
+        file: args.new_passphrase_file.as_deref(),
+        fd: args.new_passphrase_fd,
+        none: args.new_no_passphrase,
+        file_flag: "new-passphrase-file",
+        fd_flag: "new-passphrase-fd",
+        none_flag: "new-no-passphrase",
+    }
+}
