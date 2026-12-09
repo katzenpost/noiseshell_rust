@@ -53,7 +53,7 @@ impl Hash {
         Zeroizing::new(self.digest(&[&outer_pad, &inner]))
     }
 
-    /// HKDF(chaining_key, input_key_material, 2).
+    /// `HKDF(chaining_key, input_key_material, 2)`.
     pub(crate) fn hkdf2(self, chaining_key: &[u8], input_key_material: &[u8]) -> (Secret, Secret) {
         let temp_key = self.hmac(chaining_key, &[input_key_material]);
         let output1 = self.hmac(&temp_key, &[&[1]]);
@@ -61,7 +61,7 @@ impl Hash {
         (output1, output2)
     }
 
-    /// HKDF(chaining_key, input_key_material, 3).
+    /// `HKDF(chaining_key, input_key_material, 3)`.
     pub(crate) fn hkdf3(
         self,
         chaining_key: &[u8],

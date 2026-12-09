@@ -366,16 +366,12 @@ impl Registry {
     /// error otherwise.
     pub fn serve(&self, incoming: Incoming) -> Result<(), Error> {
         let channel_type = incoming.channel_type().to_string();
-        match self.openers.get(&channel_type) {
-            Some(opener) => opener(incoming),
-            None => {
-                incoming.reject(
-                    OPEN_ERR_UNKNOWN_TYPE,
-                    &format!("unknown channel type {channel_type}"),
-                )?;
-                Err(Error::UnknownType(channel_type))
-            }
+        if let Some(opener) = self.openers.get(&channel_type) {
+            return opener(incoming);
         }
+        let message = format!("unknown channel type {channel_type}");
+        incoming.reject(OPEN_ERR_UNKNOWN_TYPE, &message)?;
+        Err(Error::UnknownType(channel_type))
     }
 }
 

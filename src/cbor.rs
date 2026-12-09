@@ -26,6 +26,12 @@ const MAJOR_MAP: u8 = 5;
 const FALSE: u8 = 0xf4;
 const TRUE: u8 = 0xf5;
 const NULL: u8 = 0xf6;
+/// The additional information that says how many argument bytes follow the
+/// head byte.
+const FOLLOWS_1_BYTE: u8 = 24;
+const FOLLOWS_2_BYTES: u8 = 25;
+const FOLLOWS_4_BYTES: u8 = 26;
+const FOLLOWS_8_BYTES: u8 = 27;
 
 /// A decoded CBOR data item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -130,22 +136,26 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Value, Error> {
     Ok(value)
 }
 
-/// Writes the head of an item: its major type and argument, shortest form.
+/// Writes the head of an item: its major type and argument, shortest form
+/// (in the head byte, or in 1, 2, 4 or 8 more bytes).
 pub fn write_head(out: &mut Vec<u8>, major: u8, argument: u64) {
     let major = major << 5;
-    if argument < 24 {
-        out.push(major | argument as u8);
-    } else if let Ok(byte) = u8::try_from(argument) {
-        out.extend_from_slice(&[major | 24, byte]);
-    } else if let Ok(short) = u16::try_from(argument) {
-        out.push(major | 25);
-        out.extend_from_slice(&short.to_be_bytes());
-    } else if let Ok(word) = u32::try_from(argument) {
-        out.push(major | 26);
-        out.extend_from_slice(&word.to_be_bytes());
-    } else {
-        out.push(major | 27);
-        out.extend_from_slice(&argument.to_be_bytes());
+    let bytes = argument.to_be_bytes();
+    match argument {
+        0..24 => out.push(major | bytes[7]),
+        24..0x100 => out.extend([major | FOLLOWS_1_BYTE, bytes[7]]),
+        0x100..0x1_0000 => {
+            out.push(major | FOLLOWS_2_BYTES);
+            out.extend(&bytes[6..]);
+        }
+        0x1_0000..0x1_0000_0000 => {
+            out.push(major | FOLLOWS_4_BYTES);
+            out.extend(&bytes[4..]);
+        }
+        _ => {
+            out.push(major | FOLLOWS_8_BYTES);
+            out.extend(bytes);
+        }
     }
 }
 
@@ -347,12 +357,14 @@ impl IntMap {
     pub fn new(value: Value, key_count: u64) -> Result<IntMap, Error> {
         let mut fields = BTreeMap::new();
         for (key, value) in into_pairs(value)? {
-            match key {
-                Value::Integer(k) if (0..i128::from(key_count)).contains(&k) => {
-                    fields.insert(k as u64, value);
-                }
-                other => return Err(Error::UnknownField(format!("{other:?}"))),
-            }
+            let index = match &key {
+                Value::Integer(k) => u64::try_from(*k).ok().filter(|k| *k < key_count),
+                _ => None,
+            };
+            let Some(index) = index else {
+                return Err(Error::UnknownField(format!("{key:?}")));
+            };
+            fields.insert(index, value);
         }
         Ok(IntMap { fields })
     }

@@ -17,6 +17,9 @@ fn instance(kind: &str, kem: &str, nike: &str, cipher: &str, hash: &str) -> Inst
     }
 }
 
+/// A named change to a valid instance and what its error must mention.
+type Mutation = (&'static str, fn(&mut Instance), &'static str);
+
 fn pq_default() -> Instance {
     instance("pqnoise", "MLKEM768-X25519", "", "ChaChaPoly", "BLAKE2b")
 }
@@ -55,7 +58,7 @@ fn canonical_strings_round_trip() {
 
 #[test]
 fn validation_errors_name_the_problem() {
-    let cases: [(&str, fn(&mut Instance), &str); 8] = [
+    let cases: [Mutation; 8] = [
         ("unknown kind", |i| i.kind = "tls".into(), "noise"),
         ("pqnoise without kem", |i| i.kem.clear(), "requires kem"),
         (

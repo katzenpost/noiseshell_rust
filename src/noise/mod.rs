@@ -2,8 +2,8 @@
 //!
 //! A protocol of kind `noise` runs Noise XX with an hpqc NIKE as the DH
 //! function; kind `pqnoise` runs PQNoise pqXX with an hpqc KEM. No Rust
-//! Noise library implements KEM patterns, so the HandshakeState,
-//! SymmetricState and CipherState are implemented here, following the
+//! Noise library implements KEM patterns, so the `HandshakeState`,
+//! `SymmetricState` and `CipherState` are implemented here, following the
 //! Noise specification (revision 34) and nyquist, the Go library the
 //! reference implementation uses. The prologue is
 //! BLAKE2b-256(protocol string) || binding, so peers that differ in either

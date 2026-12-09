@@ -74,16 +74,16 @@ pub enum KeyCommand {
 #[derive(Debug, Args)]
 pub struct KeyNewArgs {
     /// Key kind: kem or nike.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub kind: String,
     /// hpqc scheme name (kem/schemes or nike/schemes).
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub scheme: String,
     /// Private key file to write; the public key goes to <out>.pub.
     #[arg(long)]
     pub out: Option<PathBuf>,
     /// Comment stored in the key file.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub comment: String,
     #[command(flatten)]
     pub kdf: KdfArgs,
@@ -162,13 +162,13 @@ pub enum ProtocolCommand {
 #[derive(Debug, Args)]
 pub struct ProtocolNewArgs {
     /// pqnoise (KEM, pattern pqXX) or noise (NIKE, pattern XX).
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub kind: String,
     /// hpqc KEM scheme name, for kind pqnoise.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub kem: String,
     /// hpqc NIKE scheme name, for kind noise.
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", hide_default_value = true)]
     pub nike: String,
     /// Noise cipher: ChaChaPoly or AESGCM.
     #[arg(long, default_value = "ChaChaPoly")]

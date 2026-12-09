@@ -105,9 +105,18 @@ fn pinned_peer_static() {
     assert!(matches!(run_pair(i, r).0, Err(Error::PeerStatic)));
 }
 
+/// A name, the two sides' protocols and the two sides' bindings.
+type MismatchCase = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static [u8],
+    &'static [u8],
+);
+
 #[test]
 fn mismatches_fail_cleanly() {
-    let cases: [(&str, &str, &str, &[u8], &[u8]); 9] = [
+    let cases: [MismatchCase; 9] = [
         ("kem vs nike", PQ, XX, b"", b""),
         ("nike vs kem", XX, PQ, b"", b""),
         (

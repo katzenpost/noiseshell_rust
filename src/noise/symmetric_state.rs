@@ -1,5 +1,5 @@
-//! The Noise SymmetricState: the chaining key, the handshake hash and a
-//! CipherState (Noise section 5.2).
+//! The Noise `SymmetricState`: the chaining key, the handshake hash and a
+//! `CipherState` (Noise section 5.2).
 
 use zeroize::Zeroizing;
 
@@ -16,7 +16,7 @@ pub(crate) struct SymmetricState {
 }
 
 impl SymmetricState {
-    /// InitializeSymmetric(protocol_name).
+    /// `InitializeSymmetric(protocol_name)`.
     pub(crate) fn new(protocol_name: &str, hash: Hash, cipher: Cipher) -> SymmetricState {
         let name = protocol_name.as_bytes();
         let handshake_hash = if name.len() <= hash.output_len() {
@@ -35,19 +35,19 @@ impl SymmetricState {
         }
     }
 
-    /// MixKey(input_key_material).
+    /// `MixKey(input_key_material)`.
     pub(crate) fn mix_key(&mut self, input_key_material: &[u8]) {
         let (chaining_key, temp_key) = self.hash.hkdf2(&self.chaining_key, input_key_material);
         self.chaining_key = chaining_key;
         self.cipher_state = CipherState::new(self.cipher, &truncate(&temp_key));
     }
 
-    /// MixHash(data).
+    /// `MixHash(data)`.
     pub(crate) fn mix_hash(&mut self, data: &[u8]) {
         self.handshake_hash = self.hash.digest(&[&self.handshake_hash, data]);
     }
 
-    /// MixKeyAndHash(input_key_material).
+    /// `MixKeyAndHash(input_key_material)`.
     pub(crate) fn mix_key_and_hash(&mut self, input_key_material: &[u8]) {
         let (chaining_key, temp_hash, temp_key) =
             self.hash.hkdf3(&self.chaining_key, input_key_material);
@@ -56,14 +56,14 @@ impl SymmetricState {
         self.cipher_state = CipherState::new(self.cipher, &truncate(&temp_key));
     }
 
-    /// EncryptAndHash(plaintext).
+    /// `EncryptAndHash(plaintext)`.
     pub(crate) fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, Error> {
         let ciphertext = self.cipher_state.encrypt(&self.handshake_hash, plaintext)?;
         self.mix_hash(&ciphertext);
         Ok(ciphertext)
     }
 
-    /// DecryptAndHash(ciphertext).
+    /// `DecryptAndHash(ciphertext)`.
     pub(crate) fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, Error> {
         let plaintext = self
             .cipher_state
@@ -77,7 +77,7 @@ impl SymmetricState {
         self.cipher_state.has_key()
     }
 
-    /// Split(): the two transport keys, initiator to responder first.
+    /// `Split()`: the two transport keys, initiator to responder first.
     pub(crate) fn split(&self) -> (Zeroizing<[u8; KEY_SIZE]>, Zeroizing<[u8; KEY_SIZE]>) {
         let (k1, k2) = self.hash.hkdf2(&self.chaining_key, &[]);
         (truncate(&k1), truncate(&k2))

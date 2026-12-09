@@ -122,7 +122,7 @@ impl Mux {
         let for_receiver = Arc::clone(&shared);
         thread::Builder::new()
             .name("noisesh-mux-recv".to_string())
-            .spawn(move || receiver::run(for_receiver, reader, recv))?;
+            .spawn(move || receiver::run(&for_receiver, reader, recv))?;
         Ok(Mux { shared })
     }
 
@@ -265,7 +265,7 @@ impl Drop for Mux {
 fn deadline(timeout: Duration) -> Instant {
     let now = Instant::now();
     now.checked_add(timeout)
-        .unwrap_or_else(|| now + Duration::from_secs(365 * 24 * 60 * 60))
+        .unwrap_or_else(|| now + Duration::from_hours(24 * 365))
 }
 
 impl std::fmt::Debug for Mux {

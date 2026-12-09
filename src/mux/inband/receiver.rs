@@ -1,8 +1,6 @@
 //! The receiving thread: reads records, decrypts them and dispatches their
 //! frames.
 
-use std::sync::Arc;
-
 use super::batch;
 use super::state::Shared;
 use crate::frame::Frame;
@@ -10,9 +8,9 @@ use crate::mux::{Conn, Error};
 use crate::noise::{self, CipherState};
 
 /// Runs the receiving thread until the connection ends.
-pub(super) fn run(shared: Arc<Shared>, mut conn: Box<dyn Conn>, mut cipher: CipherState) {
+pub(super) fn run(shared: &Shared, mut conn: Box<dyn Conn>, mut cipher: CipherState) {
     loop {
-        if let Err(e) = receive_record(&shared, &mut conn, &mut cipher) {
+        if let Err(e) = receive_record(shared, &mut conn, &mut cipher) {
             shared.fail(e);
             return;
         }

@@ -102,7 +102,7 @@ pub struct Instance {
     pub nike: String,
     /// A [`Cipher`] name.
     pub cipher: String,
-    /// A [`Hash`] name.
+    /// A [`Hash`](enum@Hash) name.
     pub hash: String,
 }
 

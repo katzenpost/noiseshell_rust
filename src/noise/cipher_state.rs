@@ -1,4 +1,4 @@
-//! The Noise CipherState: a key and a 64-bit nonce (Noise section 5.1).
+//! The Noise `CipherState`: a key and a 64-bit nonce (Noise section 5.1).
 
 use zeroize::Zeroizing;
 

@@ -1,4 +1,4 @@
-//! The Noise HandshakeState for the XX and pqXX patterns (Noise section
+//! The Noise `HandshakeState` for the XX and pqXX patterns (Noise section
 //! 5.3), with the static key behind [`StaticKey`].
 
 use std::sync::Arc;
@@ -32,7 +32,7 @@ pub struct Handshake {
 
 enum State {
     InProgress,
-    Done(Session),
+    Done(Box<Session>),
     Failed,
 }
 
@@ -134,7 +134,7 @@ impl Handshake {
     #[must_use]
     pub fn into_session(self) -> Option<Session> {
         match self.state {
-            State::Done(session) => Some(session),
+            State::Done(session) => Some(*session),
             State::InProgress | State::Failed => None,
         }
     }
@@ -172,7 +172,7 @@ impl Handshake {
         if !matches!(self.state, State::InProgress) {
             return Err(Error::HandshakeState);
         }
-        let initiators_turn = self.next_message % 2 == 0;
+        let initiators_turn = self.next_message.is_multiple_of(2);
         if writing != (initiators_turn == self.initiator) {
             self.state = State::Failed;
             return Err(Error::HandshakeState);
@@ -186,7 +186,7 @@ impl Handshake {
         let outcome = result.and_then(|bytes| {
             self.next_message += 1;
             if self.next_message == pattern::messages(&self.protocol).len() {
-                self.state = State::Done(self.finish()?);
+                self.state = State::Done(Box::new(self.finish()?));
             }
             Ok(bytes)
         });
@@ -235,13 +235,15 @@ impl Handshake {
                 self.symmetric.mix_key(&secret);
             }
             Token::Ekem => {
-                let (ciphertext, secret) = self.encapsulate(&self.remote_ephemeral.clone())?;
+                let remote = self.remote_kem_key(self.remote_ephemeral.as_deref())?;
+                let (ciphertext, secret) = self.encapsulate(&*remote)?;
                 self.symmetric.mix_hash(&ciphertext);
                 self.symmetric.mix_key(&secret);
                 message.extend(ciphertext);
             }
             Token::Skem => {
-                let (ciphertext, secret) = self.encapsulate(&self.remote_static.clone())?;
+                let remote = self.remote_kem_key(self.remote_static.as_deref())?;
+                let (ciphertext, secret) = self.encapsulate(&*remote)?;
                 message.extend(self.symmetric.encrypt_and_hash(&ciphertext)?);
                 self.symmetric.mix_key_and_hash(&secret);
             }
@@ -312,14 +314,17 @@ impl Handshake {
         Ok(backend.shared_secret(remote.ok_or_else(|| missing("peer key"))?)?)
     }
 
+    fn remote_kem_key(&self, remote: Option<&[u8]>) -> Result<Box<dyn kem::PublicKey>, StepError> {
+        let remote = remote.ok_or_else(|| missing("peer key"))?;
+        Ok(self.kem()?.public_key_from_bytes(remote)?)
+    }
+
     fn encapsulate(
         &mut self,
-        remote: &Option<Vec<u8>>,
+        remote: &dyn kem::PublicKey,
     ) -> Result<(Vec<u8>, SecretBytes), StepError> {
-        let kem = self.kem()?.clone();
-        let remote =
-            kem.public_key_from_bytes(remote.as_deref().ok_or_else(|| missing("peer key"))?)?;
-        Ok(kem.encapsulate(&*remote, &mut *self.rng)?)
+        let kem = Arc::clone(self.kem()?);
+        Ok(kem.encapsulate(remote, &mut *self.rng)?)
     }
 
     fn decapsulate_ephemeral(&self, ciphertext: &[u8]) -> Result<SecretBytes, StepError> {
