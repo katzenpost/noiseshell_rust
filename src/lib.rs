@@ -17,10 +17,12 @@
 //! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
 //! - [`mux`]: channels over one Noise stream (the in-band multiplexer).
 
+pub mod agent;
 pub mod cbor;
 pub mod channel;
 pub mod frame;
 pub mod keyfile;
+pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
