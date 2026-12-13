@@ -25,7 +25,7 @@ use noisesh::channel::{Env, TYPE_FILE, Winch};
 use noisesh::config::DEFAULT_PORT;
 use noisesh::log::Logger;
 use noisesh::master::{self, Exit, FileOpener, MasterServer};
-use noisesh::mux::Mux;
+use noisesh::mux::{Error as MuxError, Mux};
 use noisesh::osc7577;
 use noisesh::predict::Mode;
 use noisesh::session::{self, Blocking, Stdio};
@@ -250,7 +250,14 @@ fn client(args: &[String]) -> Result<i32, String> {
     );
     drop(watch);
     drop(terminal);
-    let code = result.map_err(|e| e.to_string())?;
+    let code = result.map_err(|e| {
+        // The server gives no reason, so neither can we.
+        if mux.closed() == Some(MuxError::Refused) {
+            format!("authentication refused by {}", t.host.address)
+        } else {
+            e.to_string()
+        }
+    })?;
     if let Some(r) = &resume {
         r.clear(&mut io::stdout());
     }

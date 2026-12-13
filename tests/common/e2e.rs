@@ -34,6 +34,9 @@ pub struct Bins {
     pub noisesh: PathBuf,
     pub noiseshd: PathBuf,
     pub keygen: PathBuf,
+    /// The server reads the `sandbox` and `sandbox_allow_partial` keys
+    /// (noiseshell_go's phase 3 merge predates them and refuses them).
+    pub sandbox_config: bool,
 }
 
 /// This crate's binaries.
@@ -43,6 +46,7 @@ pub fn rust() -> Bins {
         noisesh: PathBuf::from(env!("CARGO_BIN_EXE_noisesh")),
         noiseshd: PathBuf::from(env!("CARGO_BIN_EXE_noiseshd")),
         keygen: PathBuf::from(env!("CARGO_BIN_EXE_noisesh-keygen")),
+        sandbox_config: true,
     }
 }
 
@@ -55,6 +59,7 @@ pub fn go() -> Option<Bins> {
         noisesh: dir.join("noisesh"),
         noiseshd: dir.join("noiseshd"),
         keygen: dir.join("noisesh-keygen"),
+        sandbox_config: std::env::var_os("NOISESH_GO_SANDBOX_CONFIG").is_some_and(|v| v == "1"),
     })
 }
 
@@ -227,9 +232,11 @@ pub struct Fixture {
     pub host_line: String,
     pub user: String,
     pub proxy: Option<socks5::Server>,
+    /// Every role in one process.
+    pub no_privsep: bool,
     /// The server's `[file]` root, when the fixture configures one.
     pub file_root: PathBuf,
-    daemon: Child,
+    pub(crate) daemon: Child,
     daemon_log: Arc<Mutex<String>>,
 }
 
@@ -274,23 +281,60 @@ fn keygen(bins: &Bins, config_home: &Path, data_home: &Path, args: &[&str], stdi
     );
 }
 
-/// Builds the configurations, starts noiseshd and records its host key on
-/// the client side.
-pub fn start(server: &Bins, client: &Bins, transport: &str, proto: Proto) -> Fixture {
-    start_with(server, client, transport, proto, None)
+/// Whether the privilege-separated daemon can be exercised here. It runs
+/// the four roles and, run unprivileged, serves the invoking user from its
+/// XDG authorized file (what the fixture sets up). Run as root it switches
+/// uid and reads the account's real authorized file, which only a gated
+/// setup provides (`NOISESH_TEST_ROOT=1`); so as root without that, the
+/// fixtures use `--no-privsep`, as noiseshell_go's do.
+pub fn privsep_runnable() -> bool {
+    !rustix::process::geteuid().is_root()
+        || std::env::var_os("NOISESH_TEST_ROOT").is_some_and(|v| v == "1")
 }
 
-/// As [`start`]; with `file` the server config gets a `[file]` table
-/// rooted at a fresh directory ([`Fixture::file_root`]) with `file`
-/// appended to it (more `[file]` keys, or further tables). Without it the
-/// config has no `[file]` table, which servers before phase 4 refuse.
-pub fn start_with(
+/// Whether this platform has an in-process sandbox for the roles.
+pub fn sandboxed_os() -> bool {
+    cfg!(any(target_os = "freebsd", target_os = "linux"))
+}
+
+/// The sandbox keys a fixture's server config needs: best effort for
+/// `--no-privsep` and where there is no sandbox, and the QUIC partial
+/// mode acknowledged (only FreeBSD reports it).
+pub fn sandbox_toml(transport: &str, no_privsep: bool) -> String {
+    if no_privsep || !sandboxed_os() {
+        return "sandbox = \"best-effort\"\n".to_string();
+    }
+    if transport == "quic" {
+        return "sandbox_allow_partial = [\"transport-quic\"]\n".to_string();
+    }
+    String::new()
+}
+
+/// A server's files, written but not yet served.
+pub struct ServerSetup {
+    pub root: tempfile::TempDir,
+    pub server_cfg: PathBuf,
+    pub client_cfg: PathBuf,
+    pub client_data: PathBuf,
+    pub config_path: PathBuf,
+    pub id_path: String,
+    pub proxy: Option<socks5::Server>,
+    pub no_privsep: bool,
+    /// The `[file]` root, created when the config has a `[file]` table.
+    pub file_root: PathBuf,
+}
+
+/// Writes the host key, protocol, client identity and noiseshd.toml with
+/// `extra_toml` at its top.
+pub fn setup_server(
     server: &Bins,
     client: &Bins,
     transport: &str,
     proto: Proto,
+    no_privsep: bool,
+    extra_toml: &str,
     file: Option<&str>,
-) -> Fixture {
+) -> ServerSetup {
     let root = tempfile::tempdir().unwrap();
     let server_cfg = root.path().join("server-config");
     let client_cfg = root.path().join("client-config");
@@ -359,7 +403,7 @@ pub fn start_with(
         _ => ("127.0.0.1:0", "quic", None),
     };
     let mut server_toml = format!(
-        "host_key = {:?}\nprotocols = {:?}\n\n[[listener]]\ntransport = {listen_transport:?}\nlisten = {listen:?}\nprotocol = {PROTO_NAME:?}\n",
+        "{extra_toml}host_key = {:?}\nprotocols = {:?}\n\n[[listener]]\ntransport = {listen_transport:?}\nlisten = {listen:?}\nprotocol = {PROTO_NAME:?}\n",
         p(&host_key),
         p(&server_dir.join("protocols")),
     );
@@ -370,11 +414,118 @@ pub fn start_with(
     }
     let config_path = server_dir.join("noiseshd.toml");
     std::fs::write(&config_path, server_toml).unwrap();
+    ServerSetup {
+        root,
+        server_cfg,
+        client_cfg,
+        client_data,
+        config_path,
+        id_path: id_s,
+        proxy,
+        no_privsep,
+        file_root,
+    }
+}
 
+/// The daemon command for a setup.
+fn daemon_command(server: &Bins, setup: &ServerSetup) -> Command {
     let mut cmd = Command::new(&server.noiseshd);
-    xdg_env(&mut cmd, &server_cfg, root.path());
-    cmd.args(["--config", &p(&config_path), "--no-privsep", "-v"])
-        .stdin(Stdio::null())
+    xdg_env(&mut cmd, &setup.server_cfg, setup.root.path());
+    cmd.arg("--config").arg(&setup.config_path).arg("-v");
+    if setup.no_privsep {
+        cmd.arg("--no-privsep");
+    }
+    cmd
+}
+
+/// Runs noiseshd on a setup with extra environment until it exits or
+/// `timeout` passes, for configurations it must refuse at startup:
+/// its stderr and how it exited (none if it was still running).
+pub fn run_daemon(
+    server: &Bins,
+    setup: &ServerSetup,
+    env: &[(&str, &str)],
+    timeout: Duration,
+) -> (String, Option<ExitStatus>) {
+    let mut cmd = daemon_command(server, setup);
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    let mut err = child.stderr.take().unwrap();
+    let reader = thread::spawn(move || {
+        let mut s = String::new();
+        let _ = err.read_to_string(&mut s);
+        s
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break Some(status);
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break None;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    (reader.join().unwrap_or_default(), status)
+}
+
+/// Builds the configurations, starts noiseshd (privilege-separated when
+/// that can run here, else single-process) and records its host key on
+/// the client side.
+pub fn start(server: &Bins, client: &Bins, transport: &str, proto: Proto) -> Fixture {
+    start_full(server, client, transport, proto, !privsep_runnable(), None)
+}
+
+/// As [`start`]; with `file` the server config gets a `[file]` table
+/// rooted at a fresh directory ([`Fixture::file_root`]) with `file`
+/// appended to it (more `[file]` keys, or further tables). Without it the
+/// config has no `[file]` table, which servers before phase 4 refuse.
+pub fn start_with(
+    server: &Bins,
+    client: &Bins,
+    transport: &str,
+    proto: Proto,
+    file: Option<&str>,
+) -> Fixture {
+    start_full(server, client, transport, proto, !privsep_runnable(), file)
+}
+
+/// [`start`] with the daemon mode chosen: every role in one process, or
+/// privilege-separated.
+pub fn start_mode(
+    server: &Bins,
+    client: &Bins,
+    transport: &str,
+    proto: Proto,
+    no_privsep: bool,
+) -> Fixture {
+    start_full(server, client, transport, proto, no_privsep, None)
+}
+
+/// [`start_with`] and [`start_mode`] together.
+pub fn start_full(
+    server: &Bins,
+    client: &Bins,
+    transport: &str,
+    proto: Proto,
+    no_privsep: bool,
+    file: Option<&str>,
+) -> Fixture {
+    let extra = if server.sandbox_config {
+        sandbox_toml(transport, no_privsep)
+    } else {
+        String::new()
+    };
+    let setup = setup_server(server, client, transport, proto, no_privsep, &extra, file);
+    let mut cmd = daemon_command(server, &setup);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     let mut daemon = cmd.spawn().unwrap();
@@ -396,6 +547,16 @@ pub fn start_with(
         });
     }
     let user = noisesh::user::current().name;
+    let ServerSetup {
+        root,
+        server_cfg,
+        client_cfg,
+        client_data,
+        id_path: id_s,
+        proxy,
+        file_root,
+        ..
+    } = setup;
     let mut fixture = Fixture {
         server: server.clone(),
         client: client.clone(),
@@ -409,6 +570,7 @@ pub fn start_with(
         host_line: String::new(),
         user,
         proxy,
+        no_privsep,
         file_root,
         daemon,
         daemon_log,
@@ -454,6 +616,55 @@ impl Fixture {
     /// noiseshd's stderr so far.
     pub fn daemon_log(&self) -> String {
         self.daemon_log.lock().unwrap().clone()
+    }
+
+    /// Waits for the daemon's stderr to contain `s`.
+    pub fn wait_log(&self, s: &str) -> bool {
+        let deadline = Instant::now() + STARTUP_WAIT;
+        while Instant::now() < deadline {
+            if self.daemon_log().contains(s) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    /// The pid of a privilege-separated role, from its `spawned` line,
+    /// which the daemon may log after the host line `start` waits for.
+    pub fn role_pid(&self, role: &str) -> Option<i32> {
+        let marker = format!("role={role} pid=");
+        let deadline = Instant::now() + STARTUP_WAIT;
+        while Instant::now() < deadline {
+            let log = self.daemon_log();
+            let pid = log
+                .lines()
+                .filter(|l| l.contains("msg=spawned"))
+                .find_map(|l| l.split_once(&marker))
+                .and_then(|(_, rest)| rest.split_whitespace().next()?.parse().ok());
+            if pid.is_some() {
+                return pid;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
+    /// The daemon's pid.
+    pub fn daemon_pid(&self) -> i32 {
+        i32::try_from(self.daemon.id()).unwrap()
+    }
+
+    /// Waits up to `timeout` for the daemon to exit.
+    pub fn wait_daemon(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(status) = self.daemon.try_wait().unwrap() {
+                return Some(status);
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        None
     }
 
     /// How many clients the server authenticated so far.

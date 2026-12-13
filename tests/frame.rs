@@ -328,3 +328,18 @@ fn hello_is_strict() {
         Vec::<u8>::new()
     );
 }
+
+/// Go's `TestRefusedVectorAndBatch`: an envelope of kind refused with an
+/// empty body, and a batch of one.
+#[test]
+fn refused_vector_and_batch() {
+    let refused = Frame::Refused.encode().unwrap();
+    assert_eq!(hex::encode(&refused), "a2001201a0");
+    assert_eq!(Frame::decode(&refused).unwrap(), Frame::Refused);
+    assert_eq!(
+        Frame::decode(&common::hex("a2001201a0")).unwrap().kind() as u8,
+        18
+    );
+    // A body with a field is not a refused frame.
+    assert!(Frame::decode(&common::hex("a2001201a10000")).is_err());
+}

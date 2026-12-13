@@ -67,6 +67,17 @@ pub const DEFAULT_FORWARDING_ALLOW_LOCAL: bool = true;
 pub const DEFAULT_FORWARDING_ALLOW_REMOTE: bool = true;
 /// ... and GatewayPorts no.
 pub const DEFAULT_FORWARDING_GATEWAY_PORTS: bool = false;
+/// The `sandbox` policy that refuses to run unless every sandboxed role
+/// reports full confinement or an acknowledged partial one; the default.
+pub const SANDBOX_REQUIRED: &str = "required";
+/// The `sandbox` policy that logs what each role reports and runs
+/// regardless.
+pub const SANDBOX_BEST_EFFORT: &str = "best-effort";
+/// The `sandbox` policy when the key is absent.
+pub const DEFAULT_SANDBOX: &str = SANDBOX_REQUIRED;
+/// The authorized files of a privileged server, `<user>.toml`, under
+/// [`SYSTEM_CONFIG_DIR`]; consulted before the user's own.
+pub const AUTHORIZED_DIR: &str = "authorized.d";
 
 /// Why a directory cannot be found.
 #[derive(Debug, thiserror::Error)]
@@ -90,6 +101,12 @@ pub enum Error {
     /// A `[file]` root that is neither `~`, `~/...` nor absolute.
     #[error("config: [file] root must be \"~\", \"~/<dir>\" or an absolute path: {0:?}")]
     FileRoot(String),
+    /// An account name that cannot name a file.
+    #[error("config: account name is not a plain file name: {0:?}")]
+    UserName(String),
+    /// An unknown `sandbox` value.
+    #[error("config: unknown sandbox policy: {0:?} (want \"required\" or \"best-effort\")")]
+    SandboxPolicy(String),
     /// A protocol name that is not a plain file name.
     #[error("config: protocol name must not contain a path separator: {0:?}")]
     ProtocolName(String),
@@ -216,6 +233,14 @@ pub struct Server {
     /// GatewayPorts, minimal.
     #[serde(skip_serializing_if = "Forwarding::is_empty")]
     pub forwarding: Forwarding,
+    /// The confinement policy, [`SANDBOX_REQUIRED`] (the default) or
+    /// [`SANDBOX_BEST_EFFORT`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub sandbox: String,
+    /// Acknowledged partial confinements under [`SANDBOX_REQUIRED`], each
+    /// `<role>-<code>`, such as `transport-quic`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sandbox_allow_partial: Vec<String>,
 }
 
 /// The `[file]` table of `noiseshd.toml` (PLAN section 3.4): the directory
@@ -355,6 +380,11 @@ impl Server {
         if root != DEFAULT_FILE_ROOT && !root.starts_with("~/") && !Path::new(root).is_absolute() {
             return Err(Error::FileRoot(root.clone()));
         }
+        match self.sandbox.as_str() {
+            "" => self.sandbox = DEFAULT_SANDBOX.to_string(),
+            SANDBOX_REQUIRED | SANDBOX_BEST_EFFORT => {}
+            other => return Err(Error::SandboxPolicy(other.to_string())),
+        }
         if self.listeners.is_empty() {
             return Err(Error::NoListener(String::new()));
         }
@@ -423,6 +453,34 @@ pub fn load_server(path: &Path) -> Result<Server, Error> {
 /// Returns [`NoHomeError`] if neither the variable nor `$HOME` is set.
 pub fn config_dir() -> Result<PathBuf, NoHomeError> {
     xdg_dir("XDG_CONFIG_HOME", ".config")
+}
+
+/// The operator's authorized file for an account,
+/// `/etc/noisesh/authorized.d/<user>.toml`. The name must be a plain file
+/// name.
+///
+/// # Errors
+///
+/// Returns [`Error::UserName`] for a name that is empty, starts with a dot
+/// or holds a path separator.
+pub fn system_authorized_path(user: &str) -> Result<PathBuf, Error> {
+    if user.is_empty() || user.starts_with('.') || user.contains('/') {
+        return Err(Error::UserName(user.to_string()));
+    }
+    Ok(Path::new(SYSTEM_CONFIG_DIR)
+        .join(AUTHORIZED_DIR)
+        .join(format!("{user}{PROTOCOL_FILE_SUFFIX}")))
+}
+
+/// An account's own authorized file, at the XDG default under its home
+/// directory: `<home>/.config/noisesh/authorized.toml`. A server cannot see
+/// the user's environment, so nothing else is honoured.
+#[must_use]
+pub fn user_authorized_path(home: &str) -> PathBuf {
+    Path::new(home)
+        .join(".config")
+        .join(APP_DIR)
+        .join(AUTHORIZED_FILE)
 }
 
 /// `$XDG_DATA_HOME/noisesh`, by default `~/.local/share/noisesh`.

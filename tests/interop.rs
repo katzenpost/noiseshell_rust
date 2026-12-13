@@ -1,6 +1,7 @@
 //! Live interoperability with noiseshell_go: the end-to-end scenarios
 //! with a Go noiseshd and the Rust noisesh, and a Rust noiseshd and the
-//! Go noisesh, over quic, tcp and socks, plus connection sharing between
+//! Go noisesh, over quic, tcp and socks, both servers privilege-separated
+//! (where that can run, as `start` decides) and single-process, plus connection sharing between
 //! the two noisesh implementations in both roles. Each side's keygen
 //! writes its own key and protocol files, so the files cross too.
 //!
@@ -10,7 +11,7 @@
 
 mod common;
 
-use common::e2e::{Bins, CLASSICAL, PQ, go, rust, start};
+use common::e2e::{Bins, CLASSICAL, PQ, go, rust, start, start_mode};
 use common::scenarios;
 
 /// (server, client) pairings across the implementations.
@@ -102,6 +103,49 @@ fn connection_master_across_implementations() {
             );
             let f = start(&server, &master, "quic", CLASSICAL);
             scenarios::connection_master(&f, &thin);
+        }
+    }
+}
+
+/// A refused client (a wrong user) gets the refused record and reports a
+/// generic refusal naming only the host, across the implementations.
+#[test]
+fn refusal_is_generic() {
+    for (server, client) in pairings() {
+        for transport in ["quic", "tcp"] {
+            let f = start(&server, &client, transport, CLASSICAL);
+            let user = format!("nobody-{}", f.user);
+            let r = f.noisesh(
+                None,
+                &["-o", "ControlMaster=no", "-l", &user, "srv", "true"],
+            );
+            assert_eq!(
+                (r.code, r.stdout.len()),
+                (255, 0),
+                "{} noiseshd, {} noisesh: {}",
+                server.label,
+                client.label,
+                r.err()
+            );
+            assert!(
+                r.err()
+                    .contains(&format!("authentication refused by {}", f.address)),
+                "{} noiseshd, {} noisesh: {}",
+                server.label,
+                client.label,
+                r.err()
+            );
+        }
+    }
+}
+
+/// The single-process servers too: the scenarios above run against the
+/// privilege-separated ones.
+#[test]
+fn no_privsep_servers() {
+    for (server, client) in pairings() {
+        for transport in ["quic", "tcp"] {
+            scenarios::exec(&start_mode(&server, &client, transport, CLASSICAL, true));
         }
     }
 }

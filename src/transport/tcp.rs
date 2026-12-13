@@ -8,7 +8,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -117,22 +117,65 @@ impl Transport for Tcp {
     }
 
     fn listen(&self, address: &str) -> Result<Box<dyn Listener>, Error> {
-        let (socket, path) = match split_address(address)? {
-            Address::Tcp(a) => (ListenSocket::Tcp(TcpListener::bind(a)?), None),
-            Address::Unix(p) => (ListenSocket::Unix(UnixListener::bind(&p)?), Some(p)),
+        let path = match split_address(address)? {
+            Address::Unix(p) => Some(p),
+            Address::Tcp(_) => None,
         };
-        match &socket {
-            ListenSocket::Tcp(l) => l.set_nonblocking(true)?,
-            ListenSocket::Unix(l) => l.set_nonblocking(true)?,
-        }
-        let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
-        Ok(Box::new(StreamListener {
-            socket,
-            path,
-            wake_read,
-            wake_write: Mutex::new(Some(wake_write)),
-        }))
+        let socket = bind_socket(address)?;
+        let mut listener = stream_listener(socket)?;
+        // A listener of this process removes its socket file on close.
+        listener.path = path;
+        Ok(Box::new(listener))
     }
+
+    /// Binds and listens on a TCP or unix stream socket.
+    fn bind(&self, address: &str) -> Result<Option<OwnedFd>, Error> {
+        bind_socket(address).map(Some)
+    }
+
+    /// Serves on a bound TCP or unix stream socket. A unix socket's file is
+    /// left in place on close: the process that bound it owns it.
+    fn listen_fd(&self, socket: OwnedFd) -> Result<Box<dyn Listener>, Error> {
+        Ok(Box::new(stream_listener(socket)?))
+    }
+}
+
+/// A listening TCP or unix stream socket for a listen address.
+fn bind_socket(address: &str) -> Result<OwnedFd, Error> {
+    Ok(match split_address(address)? {
+        Address::Tcp(a) => TcpListener::bind(a)?.into(),
+        Address::Unix(p) => UnixListener::bind(&p)?.into(),
+    })
+}
+
+/// Wraps a listening stream socket, TCP or unix by its address family.
+fn stream_listener(socket: OwnedFd) -> Result<StreamListener, Error> {
+    let not_stream = || Error::Address("tcp: descriptor is not a listening stream socket".into());
+    let kind = rustix::net::sockopt::socket_type(&socket).map_err(io::Error::from)?;
+    if kind != rustix::net::SocketType::STREAM {
+        return Err(not_stream());
+    }
+    let family = rustix::net::getsockname(&socket)
+        .map_err(io::Error::from)?
+        .address_family();
+    let socket = match family {
+        rustix::net::AddressFamily::UNIX => ListenSocket::Unix(UnixListener::from(socket)),
+        rustix::net::AddressFamily::INET | rustix::net::AddressFamily::INET6 => {
+            ListenSocket::Tcp(TcpListener::from(socket))
+        }
+        _ => return Err(not_stream()),
+    };
+    match &socket {
+        ListenSocket::Tcp(l) => l.set_nonblocking(true)?,
+        ListenSocket::Unix(l) => l.set_nonblocking(true)?,
+    }
+    let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
+    Ok(StreamListener {
+        socket,
+        path: None,
+        wake_read,
+        wake_write: Mutex::new(Some(wake_write)),
+    })
 }
 
 /// A connected socket.
@@ -170,12 +213,12 @@ impl Stream {
     pub fn new(socket: Socket, caps: Caps) -> io::Result<Stream> {
         let remote = match &socket {
             Socket::Tcp(s) => {
-                s.set_nonblocking(false)?;
+                set_blocking(s)?;
                 s.set_nodelay(true)?;
                 s.peer_addr().map(|a| a.to_string()).unwrap_or_default()
             }
             Socket::Unix(s) => {
-                s.set_nonblocking(false)?;
+                set_blocking(s)?;
                 s.peer_addr()
                     .ok()
                     .and_then(|a| a.as_pathname().map(|p| p.display().to_string()))
@@ -337,12 +380,22 @@ impl Listener for StreamListener {
                 .local_addr()
                 .map(|a| format!("{SCHEME_TCP}{a}"))
                 .unwrap_or_default(),
-            ListenSocket::Unix(_) => self
-                .path
-                .as_ref()
-                .map(|p| format!("{SCHEME_UNIX}{}", p.display()))
+            ListenSocket::Unix(l) => l
+                .local_addr()
+                .ok()
+                .and_then(|a| {
+                    a.as_pathname()
+                        .map(|p| format!("{SCHEME_UNIX}{}", p.display()))
+                })
                 .unwrap_or_default(),
         }
+    }
+
+    fn socket(&self) -> Option<BorrowedFd<'_>> {
+        Some(match &self.socket {
+            ListenSocket::Tcp(l) => l.as_fd(),
+            ListenSocket::Unix(l) => l.as_fd(),
+        })
     }
 
     fn close(&self) {
@@ -361,4 +414,17 @@ impl Drop for StreamListener {
     fn drop(&mut self) {
         self.close();
     }
+}
+
+/// Clears `O_NONBLOCK`, which an accepted socket inherits from its
+/// listener on the BSDs, with `fcntl`: the standard library's
+/// `set_nonblocking` is an `ioctl`, which a Capsicum-limited descriptor in
+/// the sandboxed transport role may not make.
+fn set_blocking(socket: impl AsFd) -> io::Result<()> {
+    use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
+    let flags = fcntl_getfl(&socket)?;
+    if flags.contains(OFlags::NONBLOCK) {
+        fcntl_setfl(&socket, flags - OFlags::NONBLOCK)?;
+    }
+    Ok(())
 }

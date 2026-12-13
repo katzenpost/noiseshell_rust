@@ -1,5 +1,6 @@
 //! End to end with this crate's binaries on both sides, as noiseshell_go's
-//! `e2e/` package: noisesh against noiseshd --no-privsep over quic, tcp
+//! `e2e/` package: noisesh against the privilege-separated noiseshd (or
+//! --no-privsep where that cannot run, as `start` decides) over quic, tcp
 //! and socks, rsync and git as ssh replacements, a pty session and the
 //! connection master.
 

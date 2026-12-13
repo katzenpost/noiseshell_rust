@@ -78,10 +78,29 @@ pub fn prepare(inv: &Invocation) -> Result<Target, String> {
         .into_iter()
         .find(|u| !u.is_empty())
         .map_or_else(|| noisesh::user::current().name, ToString::to_string);
-    let paths = identity::paths(&inv.identities, &host.identity, protocol.scheme_name())?;
-    let (identity, identity_path) =
-        identity::load(&paths, protocol.scheme_name(), inv.passphrase_fd)?;
-    log.debug("identity", &[("file", &identity_path.display())]);
+    let known_host_key = config::load_known_hosts(&config_dir.join(config::KNOWN_HOSTS_FILE))
+        .ok()
+        .and_then(|f| f.lookup(&host.address).map(|k| k.key.0.clone()));
+    let mut wanted = inv.identities.clone();
+    wanted.push(host.identity.clone());
+    let identity = match identity::from_agent(
+        inv.option(identity::OPTION_IDENTITY_AGENT),
+        &wanted,
+        &protocol,
+        &host.address,
+        known_host_key,
+    )? {
+        Some((key, fingerprint)) => {
+            log.debug("identity", &[("agent", &fingerprint)]);
+            key
+        }
+        None => {
+            let paths = identity::paths(&inv.identities, &host.identity, protocol.scheme_name())?;
+            let (key, path) = identity::load(&paths, protocol.scheme_name(), inv.passphrase_fd)?;
+            log.debug("identity", &[("file", &path.display())]);
+            key
+        }
+    };
     let policy_name = inv
         .option(OPTION_STRICT_HOST_KEY_CHECKING)
         .unwrap_or(DEFAULT_POLICY);

@@ -20,6 +20,7 @@ mod cipher_state;
 mod handshake;
 mod hash;
 mod hello;
+mod material;
 mod pattern;
 mod record;
 mod session;
@@ -33,6 +34,7 @@ use crate::protocol::Protocol;
 pub use cipher_state::CipherState;
 pub use handshake::Handshake;
 pub use hello::{HELLO_MESSAGE_INDEX, Hello, HelloError, MAX_USER_LEN};
+pub use material::{Material, import};
 pub use record::{read_record, run, write_record};
 pub use session::{Direction, Session, derive_stream_key};
 
@@ -94,6 +96,15 @@ pub enum Error {
     /// The nonce is used up; a rekey was due.
     #[error("noise: nonce exhausted; rekey was due")]
     NonceExhausted,
+    /// A session export after stream 0 carried a record.
+    #[error("noise: session already used; its material cannot be exported")]
+    MaterialUsed,
+    /// A Split key of the wrong size in exported material.
+    #[error("noise: key is not 32 bytes")]
+    KeySize,
+    /// Exported material whose protocol instance does not fit.
+    #[error("noise: material: {0}")]
+    Material(String),
     /// The transport failed.
     #[error("noise: {0}")]
     Io(#[from] std::io::Error),

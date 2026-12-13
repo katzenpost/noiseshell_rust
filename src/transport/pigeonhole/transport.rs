@@ -275,4 +275,17 @@ impl<B: Backend> tr::Transport for Transport<B> {
     fn listen(&self, address: &str) -> Result<Box<dyn tr::Listener>, tr::Error> {
         Ok(Box::new(self.listen_label(address)?))
     }
+
+    /// None: a pigeonhole listener has no socket for a privileged process
+    /// to hand over; the process that serves it listens itself, as Go's
+    /// transport role does.
+    fn bind(&self, _address: &str) -> Result<Option<std::os::fd::OwnedFd>, tr::Error> {
+        Ok(None)
+    }
+
+    fn listen_fd(&self, _socket: std::os::fd::OwnedFd) -> Result<Box<dyn tr::Listener>, tr::Error> {
+        Err(tr::Error::Address(
+            "pigeonhole: a listener has no socket to serve on".into(),
+        ))
+    }
 }

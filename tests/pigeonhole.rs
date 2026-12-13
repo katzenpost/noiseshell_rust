@@ -332,6 +332,7 @@ fn noisesh_and_noiseshd() {
                     authorizer: &FileAuthorizer {
                         user: user.name.clone(),
                         path: authorized.clone(),
+                        uid: None,
                     },
                     log: &Logger::discard(),
                 },

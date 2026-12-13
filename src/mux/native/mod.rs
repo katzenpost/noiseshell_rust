@@ -539,6 +539,7 @@ impl MuxCore {
 
     fn dispatch_control(&self, frame: Frame) -> Result<(), Error> {
         match frame {
+            Frame::Refused => Err(Error::Refused),
             Frame::Ping => self.send_control(&Frame::Pong),
             Frame::Pong => {
                 self.lock().pongs += 1;

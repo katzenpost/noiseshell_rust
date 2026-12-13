@@ -1,10 +1,11 @@
 #!/bin/sh
 # Runs the end-to-end scenarios across the implementations: a Go noiseshd
 # with the Rust noisesh and a Rust noiseshd with the Go noisesh, over
-# quic, tcp and socks (exec, exit status and signals, stdin, env, host key
-# policy, pqXX with a passphrase, rsync, git, a pty session), and the
-# connection master with a master of one implementation serving a thin
-# client of the other (tests/interop.rs).
+# quic, tcp and socks, the servers privilege-separated (exec, exit status
+# and signals, stdin, env, host key policy, pqXX with a passphrase, rsync,
+# git, a pty session, the refusal of an unauthorized client) and
+# single-process (exec), and the connection master with a master of one
+# implementation serving a thin client of the other (tests/interop.rs).
 #
 # Usage: interop/e2e-interop.sh <noiseshell_go checkout>
 #

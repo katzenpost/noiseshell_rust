@@ -414,3 +414,387 @@ pub fn dup_inherited(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
     rustix::io::fcntl_getfd(borrowed)?;
     Ok(rustix::io::dup(borrowed)?)
 }
+
+/// Takes ownership of a descriptor number this process inherited from its
+/// parent (a role's endowment), marking it close-on-exec so that it
+/// reaches no program this process runs.
+///
+/// # Errors
+///
+/// Returns `EBADF` for a negative or closed descriptor.
+pub fn take_inherited(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: borrowed only for fcntl, which fails with EBADF unless the
+    // descriptor is open.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::fcntl_getfd(borrowed)?;
+    rustix::io::fcntl_setfd(borrowed, rustix::io::FdFlags::CLOEXEC)?;
+    // SAFETY: the descriptor is open and was handed to this process by its
+    // parent for this purpose; nothing else in the process owns it, and
+    // each endowment entry is taken once.
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+/// The uid, gid and supplementary groups a child runs as.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Credential {
+    /// The user id.
+    pub uid: u32,
+    /// The primary group id.
+    pub gid: u32,
+    /// The supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+/// Prepares `cmd` to start a privilege-separated role, between fork and
+/// exec: a new session (`setsid`), the credential if one is given
+/// (`setgroups`, `setgid`, `setuid`, in that order), death with the parent
+/// where the system has a parent-death signal (Linux, FreeBSD; set after
+/// the credential, which would clear it on Linux), and `endowment`, the
+/// descriptors the child inherits, made inheritable (close-on-exec
+/// cleared) in the child only.
+pub fn role_on_spawn(
+    cmd: &mut std::process::Command,
+    endowment: Vec<std::os::fd::RawFd>,
+    credential: Option<Credential>,
+) {
+    use std::os::unix::process::CommandExt;
+    let parent = std::process::id();
+    // SAFETY: the closure runs in the forked child before exec. It makes
+    // only system calls (setsid, setgroups, setgid, setuid, prctl or
+    // procctl, getppid, kill, fcntl), which are async-signal-safe, reads
+    // vectors allocated before the fork, and neither allocates nor takes
+    // locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if let Some(c) = &credential {
+                // The group count fits: an account has at most
+                // NGROUPS_MAX groups, and setgroups refuses more anyway.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                let n = c.groups.len() as _;
+                if libc::setgroups(n, c.groups.as_ptr().cast()) != 0
+                    || libc::setgid(c.gid as libc::gid_t) != 0
+                    || libc::setuid(c.uid as libc::uid_t) != 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            set_parent_death_signal()?;
+            if libc::getppid() as u32 != parent {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+            }
+            for fd in &endowment {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+}
+
+/// SIGKILL on the parent's death. Called only between fork and exec.
+#[cfg(target_os = "linux")]
+unsafe fn set_parent_death_signal() -> io::Result<()> {
+    // SAFETY: prctl with integer arguments has no memory effects.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// SIGKILL on the parent's death. Called only between fork and exec.
+#[cfg(target_os = "freebsd")]
+unsafe fn set_parent_death_signal() -> io::Result<()> {
+    let mut signal: libc::c_int = libc::SIGKILL;
+    // SAFETY: procctl reads one int from the pointer, which is valid.
+    let rc = unsafe {
+        libc::procctl(
+            libc::P_PID,
+            0,
+            libc::PROC_PDEATHSIG_CTL,
+            (&raw mut signal).cast(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// No parent-death signal here: the broker terminates its children when
+/// it stops instead.
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+#[allow(clippy::unnecessary_wraps)]
+unsafe fn set_parent_death_signal() -> io::Result<()> {
+    Ok(())
+}
+
+/// Capsicum (FreeBSD): per-descriptor rights and capability mode.
+#[cfg(target_os = "freebsd")]
+pub mod capsicum {
+    use std::io;
+    use std::os::fd::{AsRawFd, BorrowedFd};
+
+    /// Limits `fd` to exactly `rights` (`CAP_*` values) with
+    /// `cap_rights_limit`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn limit(fd: BorrowedFd<'_>, rights: &[u64]) -> io::Result<()> {
+        let mut set = std::mem::MaybeUninit::<libc::cap_rights_t>::zeroed();
+        // SAFETY: __cap_rights_init initialises the set it is given; the
+        // variadic list is the rights, terminated by 0 as cap_rights_init
+        // terminates it.
+        unsafe {
+            libc::__cap_rights_init(libc::CAP_RIGHTS_VERSION, set.as_mut_ptr(), 0u64);
+        }
+        for right in rights {
+            // SAFETY: set is initialised; one right and the terminator.
+            unsafe {
+                libc::__cap_rights_set(set.as_mut_ptr(), *right, 0u64);
+            }
+        }
+        // SAFETY: set is initialised.
+        let set = unsafe { set.assume_init() };
+        // SAFETY: cap_rights_limit reads the set; fd is borrowed and open.
+        if unsafe { libc::cap_rights_limit(fd.as_raw_fd(), &raw const set) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Enters capability mode: from now on no global namespace (paths,
+    /// new sockets by address) is reachable. Irreversible.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn enter() -> io::Result<()> {
+        // SAFETY: cap_enter has no memory effects.
+        if unsafe { libc::cap_enter() } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Whether this process is in capability mode (`cap_getmode`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn in_capability_mode() -> io::Result<bool> {
+        let mut mode: libc::c_uint = 0;
+        // SAFETY: cap_getmode writes one unsigned int to a valid pointer.
+        if unsafe { libc::cap_getmode(&raw mut mode) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(mode != 0)
+    }
+}
+
+/// Linux confinement: `no_new_privs`, `RLIMIT_FSIZE` and Landlock.
+#[cfg(target_os = "linux")]
+pub mod linux {
+    use std::io;
+    use std::os::fd::{FromRawFd, OwnedFd};
+
+    /// `LANDLOCK_CREATE_RULESET_VERSION`.
+    const CREATE_RULESET_VERSION: u32 = 1;
+    /// The variadic arguments of prctl and syscall are unsigned longs, as
+    /// the kernel reads them.
+    const ZERO: libc::c_ulong = 0;
+    const ONE: libc::c_ulong = 1;
+
+    /// `struct landlock_ruleset_attr` of Landlock ABI 1.
+    #[repr(C)]
+    struct RulesetAttr {
+        handled_access_fs: u64,
+    }
+
+    /// Sets `no_new_privs`: no exec can gain privilege from now on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn set_no_new_privs() -> io::Result<()> {
+        // SAFETY: prctl with integer arguments has no memory effects.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, ONE, ZERO, ZERO, ZERO) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The `no_new_privs` flag as the kernel reports it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn no_new_privs() -> io::Result<i32> {
+        // SAFETY: prctl with integer arguments has no memory effects.
+        let rc = unsafe { libc::prctl(libc::PR_GET_NO_NEW_PRIVS, ZERO, ZERO, ZERO, ZERO) };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(rc)
+    }
+
+    /// Sets `RLIMIT_FSIZE` to 0, soft and hard: no byte may be written to
+    /// a regular file. Sockets and pipes are not bounded by it.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn forbid_file_writes() -> io::Result<()> {
+        // SIGXFSZ is ignored first, so that such a write (a log on a
+        // stderr the operator pointed at a file) fails with EFBIG instead
+        // of killing the process.
+        // SAFETY: SIG_IGN installs no handler code; no memory effects.
+        if unsafe { libc::signal(libc::SIGXFSZ, libc::SIG_IGN) } == libc::SIG_ERR {
+            return Err(io::Error::last_os_error());
+        }
+        let limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: setrlimit reads the struct, which is valid.
+        if unsafe { libc::setrlimit(libc::RLIMIT_FSIZE, &raw const limit) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// The kernel's Landlock ABI version, or the error that says there is
+    /// none (`ENOSYS`, or `EOPNOTSUPP` when Landlock is disabled).
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    // c_long is i64 on 64-bit targets and i32 on 32-bit ones.
+    #[allow(clippy::useless_conversion)]
+    pub fn landlock_abi() -> io::Result<i64> {
+        // SAFETY: with a null attribute and size 0 the call only reports
+        // the ABI version.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                std::ptr::null::<RulesetAttr>(),
+                0usize,
+                libc::c_ulong::from(CREATE_RULESET_VERSION),
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(i64::from(rc))
+    }
+
+    /// Enforces a Landlock domain on this process that handles the
+    /// filesystem `access` rights and allows none of them: no path is
+    /// reachable through those rights afterwards. Needs `no_new_privs`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the system's error.
+    pub fn landlock_deny_all(access: u64) -> io::Result<()> {
+        let attr = RulesetAttr {
+            handled_access_fs: access,
+        };
+        // SAFETY: the attribute is a valid ruleset_attr of the size given.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_create_ruleset,
+                &raw const attr,
+                size_of::<RulesetAttr>(),
+                ZERO,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd =
+            i32::try_from(rc).map_err(|_| io::Error::other("landlock: descriptor out of range"))?;
+        // SAFETY: the kernel just returned this new descriptor; nothing
+        // else owns it.
+        let ruleset = unsafe { OwnedFd::from_raw_fd(fd) };
+        // SAFETY: landlock_restrict_self takes a ruleset descriptor and
+        // flags; it has no memory effects.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                std::os::fd::AsRawFd::as_raw_fd(&ruleset),
+                ZERO,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+/// Marks every descriptor above standard error close-on-exec. A daemon
+/// calls it first thing: a descriptor it inherited without close-on-exec
+/// (its own parent's leak) would otherwise reach every process it starts,
+/// a sandboxed role among them, which could then open files through a
+/// leaked directory. `close_range` with `CLOSE_RANGE_CLOEXEC` where the
+/// kernel has it (FreeBSD 13.1, Linux 5.11), else each descriptor up to
+/// the open-files limit (at most 65536, should the limit be unbounded) in
+/// turn.
+pub fn cloexec_inherited() {
+    const SWEEP_MAX: i32 = 1 << 16;
+    if cloexec_range() {
+        return;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the struct, which is valid.
+    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
+        i32::try_from(limit.rlim_cur).map_or(SWEEP_MAX, |n| n.min(SWEEP_MAX))
+    } else {
+        1024
+    };
+    for fd in 3..max {
+        // SAFETY: fcntl on a descriptor number has no memory effects; a
+        // number that is not open fails with EBADF and is skipped.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn cloexec_range() -> bool {
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+    // descriptors; no memory effects.
+    unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn cloexec_range() -> bool {
+    let (first, last, flags): (libc::c_ulong, libc::c_ulong, libc::c_ulong) = (
+        3,
+        libc::c_ulong::from(u32::MAX),
+        libc::c_ulong::from(libc::CLOSE_RANGE_CLOEXEC),
+    );
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+    // descriptors; no memory effects.
+    unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) == 0 }
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+fn cloexec_range() -> bool {
+    false
+}

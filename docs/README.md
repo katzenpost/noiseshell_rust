@@ -4,15 +4,16 @@ The specification is noiseshell_go's
 [docs/spec/README.md](https://github.com/katzenpost/noiseshell_go/blob/main/docs/spec/README.md);
 this crate implements its sections 1 to 5, 7, 9 and 10 as noiseshell_go
 has them at its phase 2 merge, and, from the spec on noiseshell_go's
-`main`, section 12 (the agent), the socket ownership rules of section 10,
-file mode (section 6, in the library and in `noisesh file` and
-`noiseshd`), port forwarding (section 5.2), the fingerprint words and
-identicon, phase 5 (the coalescing rules of 4.1, roaming in 4.2,
-`echo_ack`, predictive echo and output pacing in 5.1, and OSC 7577 resume
-reports), and, behind the `pigeonhole` feature, section 13 as
-noiseshell_go's `main` has it since its pigeonhole service rewrite (below).
-Where the two implementations differ, the differences are below. None changes a
-byte on the wire for inputs Go produces.
+`main`, section 11 (privilege separation: the role IPC, the session
+relay, the sandbox reports and policy), section 12 (the agent), the
+socket ownership rules of section 10, file mode (section 6, in the
+library and in `noisesh file` and `noiseshd`), port forwarding (section
+5.2), the fingerprint words and identicon, phase 5 (the coalescing rules
+of 4.1, roaming in 4.2, `echo_ack`, predictive echo and output pacing in
+5.1, and OSC 7577 resume reports), and, behind the `pigeonhole` feature,
+section 13 as noiseshell_go's `main` has it since its pigeonhole service
+rewrite (below). Where the two implementations differ, the differences
+are below. None changes a byte on the wire for inputs Go produces.
 
 ## Handshake
 
@@ -207,6 +208,81 @@ peer.
   completions come from clap_complete (bash, zsh, fish, elvish,
   powershell), Go's from cobra.
 
+## Phase 3: the privilege-separated server
+
+`noiseshd` runs privilege-separated by default, as noiseshell_go's does:
+a broker, a key role, a transport role and one session role per
+connection, one binary re-executed with a hidden `--role`
+(`src/privsep/`), and the key and transport roles confined
+(`src/sandbox.rs`). The role protocol, the hand-off, the relay frames and
+the sandbox policy are Go `main`'s (`46ae9989`), whose role messages
+`testdata/privsep_vectors.json` checks byte for byte; the configuration
+and the authorized files stay at the phase 3 merge's layout (`1e64107`,
+XDG directories, a protocols directory, inline authorized keys), which
+the live interop runs against. `noisesh` authenticates through
+noisesh-agent as Go's does (`-o IdentityAgent`, the default socket, `-i`
+matched by fingerprint, every operation bound to the protocol hash and
+the known host key). These differences remain; none is visible to a
+client.
+
+- A role's descriptors are inherited at the numbers they have in the
+  broker, which lists them on a hidden `--endowment` flag in the role's
+  `FD_*` order; Go's `ExtraFiles` moves them to 3, 4, 5 and so on, and a
+  `ListenerSpec`'s `FD` carries that number. The standard library can
+  move descriptors only with `dup2` between fork and exec, which could
+  land on the descriptor it reports exec errors on.
+- noiseshd marks every descriptor it inherited above standard error
+  close-on-exec at startup (`close_range` where the kernel has
+  `CLOSE_RANGE_CLOEXEC`), so that no descriptor its own parent leaked
+  reaches a role or a user's program: a leaked directory would let a
+  confined role open files beneath it. Go's broker passes such
+  descriptors on.
+- Capsicum limits the log descriptor and standard error of a role (Go
+  limits standard error, its log descriptor being a separate one), and a
+  stream listener's own descriptor (Go limits a duplicate of it).
+- An accepted TCP or unix socket is made blocking with `fcntl`: the
+  standard library's `set_nonblocking` is an `ioctl`, which Go's socket
+  rights do not allow. Go's runtime needs no such call.
+- On Linux the sandbox ignores `SIGXFSZ` before it sets `RLIMIT_FSIZE`
+  to 0, so that a role whose stderr the operator pointed at a file loses
+  the log line (`EFBIG`) instead of being killed.
+- The relay: the session side never sends `reset` when the native mux
+  stops reading a stream (it drops what arrives instead, and the stream's
+  FIN goes out as usual), because a reset racing the bytes the transport
+  still has to forward would discard them; a `reset` that follows the
+  peer's `fin` leaves the bytes the `fin` completed to be read. A stream
+  leaves the relay's table once both its halves are dropped; Go's table
+  only grows. The hand-off is decoded strictly (Go's `readHandoff` uses
+  the default decoder).
+- The broker watches its role processes by polling, and when several
+  have exited at once names the one that did not exit cleanly (the key
+  role exits 0 once the transport that talked to it is gone); Go names
+  whichever `Wait` returns first. Exits are worded as Go words them
+  (`exit status 1`, `signal: killed`).
+- A session spawned by a root broker gets the account's groups from
+  `/etc/group` and, as in Go, no login shell (`/bin/sh`); `os/user` has
+  none.
+- The session role gets Go's file mode and forwarding flags
+  (`--file-root`, `--file-read-only`, `--file-allow`, `--file-deny`,
+  `--forward-local`, `--forward-remote`, `--forward-gateway-ports`) and
+  serves file channels, `direct_tcp` and the forwarding global requests
+  with the account's authority, as Go's does. A listener without a
+  socket (`NO_FD`, the pigeonhole transport) is opened by the transport
+  role itself, as in Go (see the pigeonhole section).
+- On macOS the role reports `no sandbox mechanism on macos` (Go:
+  `darwin`).
+- Go's `TestCTIDHThroughSandboxedTransport` uses the CTIDH512-X25519 KEM,
+  which hpqc Rust does not have; `tests/privsep.rs` runs the `ctidh1024`
+  NIKE through the sandboxed transport instead.
+- The `refused` frame and `Pending::refuse` came with Go's phase 3 too
+  (a refused client is told so before the connection closes, and
+  `noisesh` prints `authentication refused by <host>`), as did the
+  authorizers' StrictModes check and the per-account authorized files of
+  a root broker (`/etc/noisesh/authorized.d/<user>.toml`, else
+  `~/.config/noisesh/authorized.toml`). The client side of the phase 3
+  handshake change, deciding the host key before message 3, is not
+  ported yet.
+
 ## Phase 4: forwarding and file mode
 
 The forwarding and file mode CLI interop runs against noiseshell_go's
@@ -248,9 +324,10 @@ differences remain; none is visible on the wire to a Go peer.
 
 ### File mode in the binaries
 
-- `noiseshd` opens the `[file]` root per file channel with the server's
-  authority, as Go's `--no-privsep` session role does, and refuses the
-  channel with Go's message when it cannot.
+- The session role (the one process under `--no-privsep`) opens
+  the `[file]` root per file channel with the account's authority, as
+  Go's session role does, and refuses the channel with Go's message when
+  it cannot.
 - The connection master relays file channels (`KIND_FILE`) as Go's does
   at the pinned commit: one exit record, code 0 or the error, then the
   file protocol bytes; either side's end closes both.
@@ -263,8 +340,6 @@ differences remain; none is visible on the wire to a Go peer.
   are kept, where Go escapes them too.
 - `noisesh file --help` prints the long description and the usage line;
   Go's comes from cobra, with flags and subcommands.
-- noisesh reads its identity from a key file only: Go's noisesh can ask
-  noisesh-agent, for exec and file mode alike; that is not ported yet.
 
 ### Fingerprints
 
@@ -345,8 +420,11 @@ a host's `voucher_file` and `state_dir`) is not ported.
   minutes). thin_client's `check-live.sh` shows how to build and start a
   kpclientd for a public network; Go's `NOISESH_TEST_LOCALNET` harness
   builds katzenpost's Go localnet in process and is not ported.
-- Privilege separation is not in this crate yet; a pigeonhole listener
-  runs under `--no-privsep` like every other.
+- Under privilege separation a pigeonhole listener has no socket for the
+  broker to hand over (`NO_FD`): the transport role opens it itself,
+  before it confines itself, as Go's does. As in Go it needs `sandbox =
+  "best-effort"`: the service keeps writing its database, which
+  capability mode and Linux's `RLIMIT_FSIZE` of 0 forbid.
 
 ## Phase 5: predictive echo, roaming, output pacing
 

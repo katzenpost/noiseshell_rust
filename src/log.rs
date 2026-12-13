@@ -120,6 +120,11 @@ impl Logger {
     pub fn warn(&self, msg: &str, attrs: &[(&str, &dyn std::fmt::Display)]) {
         self.log(Level::Warn, msg, attrs);
     }
+
+    /// [`Logger::log`] at [`Level::Error`].
+    pub fn error(&self, msg: &str, attrs: &[(&str, &dyn std::fmt::Display)]) {
+        self.log(Level::Error, msg, attrs);
+    }
 }
 
 /// slog quotes a value that is empty or holds a space, `=`, `"` or a

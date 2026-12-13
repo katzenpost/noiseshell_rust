@@ -12,21 +12,24 @@ Go reference implementation,
 
 ## Is it for you?
 
-Only for reading, contributing and testing. This is phase 2: `noisesh`
-and a single-process `noiseshd --no-privsep` run exec and shell sessions,
-with or without a pty, over QUIC, TCP and SOCKS5 (Tor), with exit status,
-the ssh flag subset rsync and git use, and connection sharing; they
-interoperate with noiseshell_go's binaries in both directions.
-`noisesh-keygen` and `noisesh-agent` (the key agent and its client
-library) work. Port forwarding (`-L`, `-R`, `-D`) and file mode
-(`noisesh file`) work between noisesh and noiseshd, also across the two
-implementations; noisesh does not use the agent yet. On a terminal
+Only for reading, contributing and testing. This is phase 5: `noisesh`
+and `noiseshd` run exec and shell sessions, with or without a pty, over
+QUIC, TCP and SOCKS5 (Tor), with exit status, the ssh flag subset rsync
+and git use, and connection sharing; they interoperate with
+noiseshell_go's binaries in both directions. `noiseshd` is
+privilege-separated by default: a broker, a key holder, a transport that
+runs every handshake, and one session per connection, the key and
+transport roles confined with Capsicum (FreeBSD) or Landlock (Linux);
+`--no-privsep` runs every role in one process. Port forwarding (`-L`,
+`-R`, `-D`) and file mode (`noisesh file`) work between noisesh and
+noiseshd, also across the two implementations. `noisesh` authenticates
+with `noisesh-agent` when one holds a matching identity. On a terminal
 noisesh predicts local echo as mosh does (`--predict`), shows mosh's
 "last contact" banner when the server goes quiet, moves a QUIC
 connection to a fresh socket to roam, and reports interactive sessions
-to terminals that resume them (OSC 7577). There is no
-privilege separation yet, and no security review. It is not SSH and does not read OpenSSH
-files. If you need a remote shell today, use
+to terminals that resume them (OSC 7577). There is no security review.
+It is not SSH and does not read OpenSSH files. If you need a remote
+shell today, use
 [OpenSSH](https://www.openssh.com/).
 
 ## Fastest path
@@ -48,12 +51,16 @@ noisesh-keygen protocol new --kind pqnoise --kem MLKEM768-X25519 --name pq --out
 cat > /tmp/srv/noiseshd.toml <<'TOML'
 host_key = "/tmp/srv/host_key"
 protocols = "/tmp/srv/protocols"
+# FreeBSD: a QUIC listener keeps the transport role out of capability
+# mode, a partial confinement to acknowledge; macOS has no sandboxing
+# for the roles and needs sandbox = "best-effort".
+sandbox_allow_partial = ["transport-quic"]
 [[listener]]
 transport = "quic"
 listen = "127.0.0.1:7447"
 protocol = "pq"
 TOML
-noiseshd --config /tmp/srv/noiseshd.toml --no-privsep   # prints the host line
+noiseshd --config /tmp/srv/noiseshd.toml   # prints the host line
 
 # Client side (another terminal): an identity, authorized for your user.
 noisesh-keygen key new --kind kem --scheme MLKEM768-X25519 --no-passphrase
@@ -105,7 +112,13 @@ builds the whole setup the same way.
   pigeonhole service and its client, docs/README.md); quic and pigeonhole
   are the only async code.
 - `src/conn.rs`: dial and accept: handshake with the hello, host key
-  policy, authorization.
+  policy, authorization (one account, or every account for a root
+  server, with StrictModes), the refused record.
+- `src/privsep/`: the privilege-separated server: the role IPC and its
+  messages, the session relay, and the broker, key, transport and
+  session roles.
+- `src/sandbox.rs`: the key and transport roles' confinement (Capsicum,
+  Landlock) and what they report.
 - `src/config/`: client and server TOML, known_hosts, authorized keys,
   XDG paths and the runtime directory.
 - `src/session/`: the session channel: exec, shell, pty, env, signals,
@@ -130,16 +143,17 @@ from Go.
 
 ## Status
 
-Pre-alpha, phase 2. Unix only: Linux, FreeBSD and macOS are supported
+Pre-alpha, phase 5. Unix only: Linux, FreeBSD and macOS are supported
 and tested in CI; other BSDs are best effort. Windows is not supported,
 and the crate refuses to compile on non-Unix targets. Depends on hpqc's Rust port (crate `hpqc` 0.0.96, git
 pinned), which lacks some schemes hpqc Go has (HQC, sntrup, FrodoKEM,
 X-Wing, Kyber, hedged ML-KEM, most CTIDH variants; see `src/schemes.rs`);
 protocol validation names them as Go-only.
 
-Interoperates with noiseshell_go at its phase 2 merge (`1bf206e`; the
-agent and file mode with `main`). What
-proves it:
+Interoperates with noiseshell_go at its phase 3 merge (`1e64107`,
+whose test vectors are its phase 2 merge's; forwarding and the file
+mode CLI with its phase 4b merge, `b2a50cf`; the agent, file mode and
+the role protocol with `main`). What proves it:
 
 - the Go key file, XX transcript and stream key vectors reproduce byte for
   byte (`testdata/`, `tests/keyfile.rs`, `tests/handshake_vectors.rs`);
@@ -153,9 +167,14 @@ proves it:
   roles) followed by an in-band mux exchange;
 - `interop/e2e-interop.sh`: Go's end-to-end scenarios (exec, exit status,
   signals, stdin, env, host key policy, pqXX with a passphrase, rsync,
-  git, a pty session) with a Go noiseshd and the Rust noisesh and the
-  other way round, over quic, tcp and socks, and each noisesh serving
-  the other as connection master (`tests/interop.rs`).
+  git, a pty session, a refused client) with a Go noiseshd and the Rust
+  noisesh and the other way round, over quic, tcp and socks, both
+  servers privilege-separated, and each noisesh serving the other as
+  connection master (`tests/interop.rs`);
+- `interop/privsep-interop.sh`: the role messages, the session hand-off
+  and the relay frames encode as Go's do, and the role decoder accepts
+  what Go's accepts (`testdata/privsep_vectors.json`,
+  `tests/privsep_vectors.rs`, against noiseshell_go `main`);
 - `interop/agent-interop.sh`: the agent wire vectors
   (`testdata/agent_vectors.json`), Go and Rust agents with Go and Rust
   clients in all four pairings, each `noisesh-agent` CLI managing the
@@ -185,7 +204,7 @@ proves it:
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test                                    # includes tests/e2e.rs (rsync, git when installed)
+cargo test                                    # includes tests/e2e.rs and tests/privsep.rs (rsync, git when installed)
 NOISESH_ALL_SCHEMES=1 cargo test --test handshake   # every registered scheme, slow
 cargo clippy --features pigeonhole --all-targets -- -D warnings
 cargo test --features pigeonhole              # the pigeonhole transport, over an in-memory mixnet
@@ -195,6 +214,7 @@ interop/keyfile-interop.sh ../noiseshell_go   # needs Go
 interop/session-interop.sh ../noiseshell_go   # needs Go
 interop/e2e-interop.sh ../noiseshell_go       # needs Go, rsync and git
 interop/agent-interop.sh ../noiseshell_go     # needs Go and the agent package
+interop/privsep-interop.sh ../noiseshell_go   # needs Go, a checkout of main
 interop/filemode-interop.sh ../noiseshell_go  # needs Go, a checkout of main
 interop/fingerprint-vectors.sh ../noiseshell_go  # needs Go, a checkout of main
 interop/forward-interop.sh ../noiseshell_go   # needs Go, a checkout of b2a50cf
