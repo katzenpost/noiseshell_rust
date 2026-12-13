@@ -1,0 +1,337 @@
+//! The listening master.
+
+use std::fs::{self, File};
+use std::io::{self, IoSliceMut, Read, Write};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, poll};
+use rustix::io::{FdFlags, fcntl_setfd};
+use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
+
+use super::owner::{check_peer, lock_owner, remove_stale, unlock_owner};
+use super::{
+    Error, Exit, KIND_REQUEST, KIND_WINCH, MAX_MESSAGE, PASSED_FDS, Request, SOCKET_MODE,
+    decode_record, decode_winch, protocol, read_record,
+};
+use crate::cancel::Cancel;
+use crate::channel::Winch;
+use crate::session::Stdio;
+
+/// How often a passed stdin's reader looks at its stop flag.
+const POLL_TICK: Duration = Duration::from_millis(200);
+
+/// Runs one passed-in session and returns its exit code and, if it
+/// failed, why. `cancel` fires when the thin client goes away.
+pub type Handler = Arc<dyn Fn(Request, Stdio, Receiver<Winch>, &Cancel) -> Exit + Send + Sync>;
+
+/// A listening master. [`MasterServer::serve`] runs on a thread of its
+/// own; [`MasterServer::close`] ends it.
+pub struct MasterServer {
+    path: PathBuf,
+    listener: UnixListener,
+    lock: Mutex<Option<File>>,
+    wake: (OwnedFd, Mutex<Option<OwnedFd>>),
+    active: Mutex<usize>,
+    idle: Condvar,
+}
+
+impl std::fmt::Debug for MasterServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MasterServer")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MasterServer {
+    /// Becomes the master for `path`: takes the owner lock
+    /// ([`Error::InUse`] if another master holds it), removes a stale
+    /// socket file left by a master that died (only after a connect to it
+    /// fails) and binds the socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InUse`] and the operating system's errors.
+    pub fn listen(path: &Path) -> Result<MasterServer, Error> {
+        if let Some(dir) = path.parent() {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+        }
+        let lock = lock_owner(path)?;
+        let bound = match UnixListener::bind(path) {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
+                remove_stale(path).and_then(|()| Ok(UnixListener::bind(path)?))
+            }
+            other => other.map_err(Error::from),
+        };
+        let listener = match bound.and_then(|l| {
+            fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
+            l.set_nonblocking(true)?;
+            Ok(l)
+        }) {
+            Ok(l) => l,
+            Err(e) => {
+                unlock_owner(lock, path);
+                return Err(e);
+            }
+        };
+        let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        Ok(MasterServer {
+            path: path.to_path_buf(),
+            listener,
+            lock: Mutex::new(Some(lock)),
+            wake: (wake_read, Mutex::new(Some(wake_write))),
+            active: Mutex::new(0),
+            idle: Condvar::new(),
+        })
+    }
+
+    /// The socket's path.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn closed(&self) -> bool {
+        self.wake.1.lock().map_or(true, |w| w.is_none())
+    }
+
+    /// Accepts thin clients until [`MasterServer::close`] and runs
+    /// `handler` for each on a thread of its own.
+    pub fn serve(self: &Arc<Self>, handler: &Handler) {
+        loop {
+            if self.closed() {
+                return;
+            }
+            let woken = {
+                let mut fds = [
+                    PollFd::new(&self.listener, PollFlags::IN),
+                    PollFd::new(&self.wake.0, PollFlags::IN),
+                ];
+                match poll(&mut fds, None) {
+                    Ok(_) => !fds[1].revents().is_empty(),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(_) => return,
+                }
+            };
+            if woken || self.closed() {
+                return;
+            }
+            let socket = match self.listener.accept() {
+                Ok((s, _)) => s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(_) => return,
+            };
+            *self.active.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            let server = Arc::clone(self);
+            let handler = Arc::clone(handler);
+            thread::spawn(move || {
+                let _ = serve_one(socket, &handler);
+                let mut active = server.active.lock().unwrap_or_else(PoisonError::into_inner);
+                *active -= 1;
+                if *active == 0 {
+                    server.idle.notify_all();
+                }
+            });
+        }
+    }
+
+    /// Returns once no passed-in session is running (at once if none is).
+    pub fn wait_idle(&self) {
+        let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+        while *active > 0 {
+            active = self
+                .idle
+                .wait(active)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Stops listening, removes the socket and the lock file, and then
+    /// releases the owner lock.
+    pub fn close(&self) {
+        let writer = self.wake.1.lock().ok().and_then(|mut w| w.take());
+        if writer.is_none() {
+            return;
+        }
+        drop(writer);
+        let _ = fs::remove_file(&self.path);
+        if let Some(lock) = self.lock.lock().ok().and_then(|mut l| l.take()) {
+            unlock_owner(lock, &self.path);
+        }
+    }
+}
+
+impl Drop for MasterServer {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// The master's end of one thin client: receive the request and its
+/// descriptors, run the session, send the exit record.
+fn serve_one(mut socket: UnixStream, handler: &Handler) -> Result<(), Error> {
+    socket.set_nonblocking(false)?;
+    check_peer(&socket)?;
+    let (request, fds, rest) = receive_request(&socket)?;
+    let [stdin, stdout, stderr]: [OwnedFd; PASSED_FDS] =
+        fds.try_into().map_err(|_| protocol("descriptor count"))?;
+    let cancel = Cancel::new();
+    let (resize_tx, resize) = mpsc::channel();
+    {
+        // Bytes after the request in the first read start the winch
+        // stream; its end, or anything but a winch, ends the session.
+        let mut stream = io::Cursor::new(rest).chain(socket.try_clone()?);
+        let cancel = cancel.clone();
+        thread::spawn(move || {
+            loop {
+                let next = read_record(&mut stream)
+                    .ok()
+                    .and_then(|r| decode_record(&r).ok())
+                    .filter(|(kind, _)| *kind == KIND_WINCH)
+                    .and_then(|(_, body)| decode_winch(body).ok());
+                match next {
+                    Some(w) => {
+                        if resize_tx.send(w).is_err() {
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            cancel.cancel();
+        });
+    }
+    let stdin = PassedStdin::new(stdin);
+    let stop = stdin.stopper();
+    let stdio = Stdio {
+        stdin: Some(Box::new(stdin)),
+        stdout: Box::new(File::from(stdout)),
+        stderr: Box::new(File::from(stderr)),
+    };
+    let exit = handler(request, stdio, resize, &cancel);
+    stop.store(true, Ordering::Release);
+    let record = exit.encode()?;
+    socket.write_all(&record)?;
+    Ok(())
+}
+
+/// Reads the first record with its ancillary descriptors; returns the
+/// bytes that followed it in the same read.
+fn receive_request(socket: &UnixStream) -> Result<(Request, Vec<OwnedFd>, Vec<u8>), Error> {
+    let mut buf = vec![0u8; MAX_MESSAGE + 2];
+    let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(8))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let received = loop {
+        let mut iov = [IoSliceMut::new(&mut buf)];
+        match recvmsg(socket, &mut iov, &mut control, RecvFlags::empty()) {
+            Ok(r) => break r,
+            Err(rustix::io::Errno::INTR) => {}
+            Err(e) => return Err(Error::Io(e.into())),
+        }
+    };
+    let mut fds = Vec::new();
+    for message in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(rights) = message {
+            fds.extend(rights);
+        }
+    }
+    for fd in &fds {
+        let _ = fcntl_setfd(fd, FdFlags::CLOEXEC);
+    }
+    if fds.len() != PASSED_FDS {
+        return Err(protocol(format!(
+            "{} descriptors, want {PASSED_FDS}",
+            fds.len()
+        )));
+    }
+    let mut n = received.bytes;
+    if n < 2 {
+        return Err(protocol("short first message"));
+    }
+    let size = usize::from(u16::from_be_bytes([buf[0], buf[1]]));
+    let mut reader = socket;
+    while n - 2 < size {
+        let m = reader.read(&mut buf[n..])?;
+        if m == 0 {
+            return Err(protocol("short first message"));
+        }
+        n += m;
+    }
+    let (kind, body) = decode_record(&buf[2..2 + size])?;
+    if kind != KIND_REQUEST {
+        return Err(protocol(format!("first message is kind {kind}")));
+    }
+    let request = Request::decode(body)?;
+    Ok((request, fds, buf[2 + size..n].to_vec()))
+}
+
+/// A passed-in stdin: reads wait in `poll` so the master can stop them
+/// when the session ends, as Go does by closing the non-blocking file.
+pub struct PassedStdin {
+    file: File,
+    stop: Arc<AtomicBool>,
+}
+
+impl PassedStdin {
+    /// Wraps a descriptor.
+    #[must_use]
+    pub fn new(fd: OwnedFd) -> PassedStdin {
+        PassedStdin {
+            file: File::from(fd),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Setting the flag ends the next read with end of file.
+    #[must_use]
+    pub fn stopper(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+}
+
+impl Read for PassedStdin {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.stop.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            let ready = {
+                let mut fds = [PollFd::new(&self.file, PollFlags::IN)];
+                let tick = rustix::event::Timespec::try_from(POLL_TICK).ok();
+                match poll(&mut fds, tick.as_ref()) {
+                    Ok(n) => n > 0,
+                    Err(rustix::io::Errno::INTR) => false,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            if ready {
+                return self.file.read(buf);
+            }
+        }
+    }
+}
+
+impl AsFd for PassedStdin {
+    fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
+        self.file.as_fd()
+    }
+}

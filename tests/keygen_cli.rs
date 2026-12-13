@@ -507,10 +507,84 @@ fn protocol_import_defaults_to_the_xdg_config_dir() {
 }
 
 #[test]
-fn version_completion_and_stubs() {
+fn version_and_completion() {
     assert!(succeed(&["--version"]).starts_with("noisesh-keygen version "));
     assert!(succeed(&["completion", "bash"]).contains("noisesh-keygen"));
+}
+
+/// `host add`, as `cmd/noisesh-keygen/host_test.go`: the known-hosts
+/// entry and the protocol file, `-` from stdin, an identical protocol
+/// file kept, a different one refused, a PEM key, bad lines.
+#[test]
+fn host_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = dir.path().join("cfg");
+    let host_add = |line: &str, name: &str, stdin: Option<&str>| -> Output {
+        let mut cmd = keygen();
+        cmd.env("XDG_CONFIG_HOME", &cfg)
+            .args(["host", "add", line, "--name", name])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        let mut input = child.stdin.take().unwrap();
+        if let Some(text) = stdin {
+            input.write_all(text.as_bytes()).unwrap();
+        }
+        drop(input);
+        child.wait_with_output().unwrap()
+    };
+    let key: Vec<u8> = (1u8..=32).collect();
+    let xx = "Noise_XX_x25519_ChaChaPoly_BLAKE2b";
+    let line = noisesh::hostline::format("example.net", "7447", xx, &key);
+    let out = host_add(&line, "classic", None);
     assert!(
-        fail(&["host", "add", "noisesh://h:1/#proto=x"]).contains("not implemented in this phase")
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        text.starts_with("known host: example.net:7447 BLAKE2b:"),
+        "{text}"
+    );
+    let known = noisesh::config::load_known_hosts(&cfg.join("noisesh/known_hosts.toml")).unwrap();
+    let entry = known.lookup("example.net:7447").unwrap();
+    assert_eq!(
+        (entry.scheme.as_str(), entry.key.0.clone()),
+        ("x25519", key.clone())
+    );
+    let protocol = fs::read_to_string(cfg.join("noisesh/protocols/classic.toml")).unwrap();
+    let protocol = ProtocolFile::from_toml(&protocol).unwrap().protocol;
+    assert_eq!(protocol.protocol_string().unwrap(), xx);
+    // The same line again, from stdin: the identical protocol file stays.
+    assert!(
+        host_add("-", "classic", Some(&format!("{line}\n")))
+            .status
+            .success()
+    );
+    // Another protocol under the same name is refused.
+    let other = noisesh::hostline::format("example.net", "7447", PQ_STRING, &key);
+    let out = host_add(&other, "classic", None);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pass --name"));
+    // A PEM key in the line.
+    let pem = keyfile::public_pem("x25519", &key);
+    let line = format!(
+        "noisesh://pem.example:1/#key={}&proto={xx}",
+        noisesh::netaddr::query_escape(&pem)
+    );
+    let out = host_add(&line, "classic", None);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for bad in [
+        "noisesh://h/#proto=x&key=AA==",
+        "http://h:1/#proto=x&key=AA==",
+        "nope",
+    ] {
+        assert!(!host_add(bad, "x", None).status.success(), "{bad}");
+    }
 }

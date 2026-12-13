@@ -205,6 +205,13 @@ impl Body {
         }
     }
 
+    /// The body as a CBOR map, for embedding in other messages (the
+    /// connection master's request).
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        IntMap::build(self.fields())
+    }
+
     /// The map fields; zero optional fields are left out, as Go's
     /// `omitempty` does.
     fn fields(&self) -> Vec<(u64, Value)> {

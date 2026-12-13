@@ -1,8 +1,9 @@
 //! noisesh-keygen creates and inspects identity key files, turns protocol
 //! TOML tables into their canonical Noise protocol string and back, and
-//! (in a later phase) records a server's host line as a known host.
+//! records a server's host line as a known host.
 
 mod cli;
+mod host;
 mod key;
 mod passphrase;
 mod protocol;
@@ -34,8 +35,8 @@ enum Error {
     Passphrase(#[from] passphrase::Error),
     #[error("--kind and --scheme are required")]
     KindAndSchemeRequired,
-    #[error("not implemented in this phase")]
-    NotImplemented,
+    #[error("{0}")]
+    HostLine(String),
 }
 
 /// An I/O error with the path it happened on.
@@ -82,8 +83,8 @@ fn run(cli: Cli) -> Result<(), Error> {
             ProtocolCommand::New(args) => protocol::new(&args, &mut out),
         },
         Some(Command::Host {
-            command: HostCommand::Add { .. },
-        }) => Err(Error::NotImplemented),
+            command: HostCommand::Add { line, name },
+        }) => host::add(&line, &name, &mut out),
         Some(Command::Completion { shell }) => {
             clap_complete::generate(shell, &mut Cli::command(), NAME, &mut out);
             Ok(())
