@@ -3,7 +3,7 @@
 //! server.
 //!
 //! The TLS layer authenticates nothing. QUIC needs TLS 1.3 to exist, so a
-//! server mints an ed25519 certificate at start ([`super::cert`]) and the
+//! server mints an ed25519 certificate at start (`transport::cert`) and the
 //! client accepts any certificate (it still checks the handshake
 //! signature, as Go's `InsecureSkipVerify` does): the Noise handshake that
 //! follows on the control stream authenticates both peers by their static

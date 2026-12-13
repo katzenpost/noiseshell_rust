@@ -199,7 +199,7 @@ impl Effect {
         }
     }
 
-    fn signal(signal: &str, reply: bool) -> Effect {
+    fn send_signal(signal: &str, reply: bool) -> Effect {
         Effect {
             ok: reply,
             signal: signal.to_string(),
@@ -324,7 +324,7 @@ impl Server {
                 if self.phase != Phase::Running || self.exited {
                     return vec![Effect::reply(false)];
                 }
-                vec![Effect::signal(&e.signal, true)]
+                vec![Effect::send_signal(&e.signal, true)]
             }
             EventKind::ProcessExited => {
                 if self.exited || !matches!(self.phase, Phase::Running | Phase::Hangup) {
@@ -361,7 +361,7 @@ impl Server {
                 Phase::Running => {
                     self.phase = Phase::Hangup;
                     vec![
-                        Effect::signal(SIGNAL_HANGUP, false),
+                        Effect::send_signal(SIGNAL_HANGUP, false),
                         Effect::new(EffectKind::StartTimer),
                     ]
                 }
@@ -375,7 +375,7 @@ impl Server {
                     return Vec::new();
                 }
                 self.kill_sent = true;
-                vec![Effect::signal(SIGNAL_KILL, false)]
+                vec![Effect::send_signal(SIGNAL_KILL, false)]
             }
             EventKind::ExitReported => Vec::new(),
         }
