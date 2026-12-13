@@ -1,10 +1,25 @@
-//! The local static key, behind a small trait so that an agent process can
-//! hold it (spec section 2, "nyquist delegation").
+//! The local static key behind a small trait, and noisesh-agent, which holds
+//! decrypted identity keys for it (spec sections 2 and 12, PLAN section 5,
+//! D4).
 //!
 //! The handshake never sees private key bytes: it asks a [`NikeBackend`] for
 //! a shared secret or a [`KemBackend`] to decapsulate. [`soft_key`] makes
-//! in-process backends from a decrypted key file; phase 3 adds an agent
-//! socket behind the same traits.
+//! in-process backends from a decrypted key file; [`client::static_key`]
+//! makes backends whose operations are requests to the agent.
+//!
+//! The agent speaks CBOR over a unix socket ([`wire`]); [`store`] holds the
+//! identities with ssh-agent's constraints (lifetime, confirm-per-use,
+//! lock/unlock, destination), [`server`] serves them, and [`client`] is the
+//! other end. Every DH or decapsulate request carries session binding: the
+//! protocol instance hash, the peer's static public key and the handshake
+//! hash so far. There is no agent forwarding, ever.
+
+pub mod client;
+pub mod confirm;
+pub mod constraints;
+pub mod server;
+pub mod store;
+pub mod wire;
 
 use std::sync::Arc;
 
@@ -13,6 +28,15 @@ use secrecy::ExposeSecret;
 
 use crate::keyfile::{Key, KeyKind};
 use crate::schemes;
+
+/// The agent socket file inside the runtime directory.
+pub const SOCKET_NAME: &str = "agent.sock";
+/// Overrides the agent socket path, as `SSH_AUTH_SOCK` does for ssh.
+pub const ENV_AUTH_SOCK: &str = "NOISESH_AUTH_SOCK";
+/// The daemonised agent's pid, as `SSH_AGENT_PID` is for ssh-agent.
+pub const ENV_AGENT_PID: &str = "NOISESH_AGENT_PID";
+/// The agent socket's permissions: owner only.
+pub const SOCKET_MODE: u32 = 0o600;
 
 /// A failure of a static key operation.
 #[derive(Debug, thiserror::Error)]
