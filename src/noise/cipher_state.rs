@@ -90,7 +90,9 @@ impl CipherState {
             return;
         };
         let zeros = [0; KEY_SIZE];
+        // The ciphertext's first 32 bytes are the new key: wipe it too.
         if let Ok(sealed) = self.cipher.encrypt(key, REKEY_NONCE, &[], &zeros) {
+            let sealed = Zeroizing::new(sealed);
             let mut next = Zeroizing::new([0; KEY_SIZE]);
             next.copy_from_slice(&sealed[..KEY_SIZE]);
             self.key = Some(next);
