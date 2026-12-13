@@ -38,6 +38,10 @@ pub const FLUSH_FLOOR: Duration = Duration::from_millis(20);
 pub const FLUSH_CEILING_BASE: Duration = Duration::from_millis(250);
 /// How long the coalescer collects after the first new frame.
 pub const COLLECTION_DELAY: Duration = Duration::from_millis(8);
+/// The channel type whose frames an in-band coalescer sends ahead of every
+/// other channel's (phase 5a): the interactive session, so a keystroke or
+/// a shell's output never queues behind a file transfer's bulk data.
+pub const PRIORITY_TYPE: &str = "session";
 /// Opens awaiting accept; beyond it the mux answers [`OPEN_ERR_RESOURCE`].
 pub const INCOMING_QUEUE: usize = 64;
 /// Unanswered requests per channel, and unanswered global requests per
@@ -138,6 +142,34 @@ impl From<Error> for io::Error {
     fn from(e: Error) -> io::Error {
         io::Error::other(e)
     }
+}
+
+/// Whether a frame of this kind makes a coalescer send what it holds at
+/// once instead of on the send clock (phase 5a, spec 4.1). The control
+/// frames do: each is a round trip some caller waits on, and on a
+/// high-latency transport whose clock is seconds, waiting for it would turn
+/// a small exec into many clock ticks. `data`, `stderr`, `credit` and
+/// `echo_ack` wait for the clock, which is what batches keystrokes and
+/// bulk bytes into records. The data queued before a control frame leaves
+/// with it.
+#[must_use]
+pub fn flushes_now(kind: crate::frame::Kind) -> bool {
+    use crate::frame::Kind;
+    matches!(
+        kind,
+        Kind::Open
+            | Kind::OpenOk
+            | Kind::OpenErr
+            | Kind::Request
+            | Kind::Reply
+            | Kind::Global
+            | Kind::GlobalReply
+            | Kind::Eof
+            | Kind::Eor
+            | Kind::Close
+            | Kind::Ping
+            | Kind::Pong
+    )
 }
 
 /// The coalescer's send clock: mosh's RTT/2 clamped to [`FLUSH_FLOOR`] and

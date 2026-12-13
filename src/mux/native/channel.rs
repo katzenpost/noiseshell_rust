@@ -674,10 +674,7 @@ fn run_cost(frame: &Frame) -> Option<usize> {
 /// behind it that fit one record with it, so a burst of small frames (an
 /// acknowledgement after every keystroke) costs one record rather than
 /// one each. Lifecycle frames and the stream's first record stay alone.
-fn take_stream_run(
-    first: &OutItem,
-    outbox: &mut VecDeque<OutItem>,
-) -> Vec<(Frame, Option<Done>)> {
+fn take_stream_run(first: &OutItem, outbox: &mut VecDeque<OutItem>) -> Vec<(Frame, Option<Done>)> {
     let mut run = Vec::new();
     let Some(mut size) = (match first {
         OutItem::Send(f, _) => run_cost(f),

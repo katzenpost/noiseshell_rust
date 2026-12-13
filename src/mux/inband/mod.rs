@@ -150,14 +150,14 @@ impl Mux {
         let window = self.shared.policy.window;
         let mut state = self.shared.lock();
         state.check_open()?;
-        let id = state.add_channel(OpenState::Opening, window);
+        let id = state.add_channel(OpenState::Opening, window, channel_type);
         let open = Frame::Open {
             ch: id,
             channel_type: channel_type.to_string(),
             window,
             params,
         };
-        self.shared.enqueue(&mut state, &open)?;
+        self.shared.enqueue_channel(&mut state, id, &open)?;
         loop {
             state.check_open()?;
             let channel = state.channels.get_mut(&id).ok_or(Error::Closed)?;

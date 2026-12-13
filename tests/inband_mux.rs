@@ -278,6 +278,50 @@ fn many_small_writes_make_one_record() {
     assert_eq!(p.a_writes.load(Ordering::SeqCst) - before, 1);
 }
 
+/// On a transport whose send clock is seconds, control frames leave at
+/// once and take the data queued before them (phase 5a, spec 4.1): an
+/// open, a request and its reply cost one round trip each, not a clock
+/// tick, and a keystroke alone still waits for the clock.
+#[test]
+fn control_frames_skip_a_slow_clock() {
+    let p = pair(Caps {
+        rtt_hint: Duration::from_secs(20),
+        record_size_hint: 0,
+    });
+    let start = Instant::now();
+    let (a, b) = open_pair(&p.a, &p.b, "session");
+    (&a).write_all(b"abc").unwrap();
+    let mut probe = [0u8; 3];
+    thread::sleep(Duration::from_millis(300));
+    thread::scope(|s| {
+        let server = s.spawn(|| {
+            let request = b.next_request().unwrap();
+            // The data queued before the request arrived with it.
+            assert_eq!(read_exactly(&b, 3), b"abc");
+            request.reply(true, vec![0xa0]).unwrap();
+        });
+        let (ok, params) = a.request("exec", vec![0xa0], WAIT).unwrap();
+        assert!(ok);
+        assert_eq!(params, [0xa0]);
+        server.join().unwrap();
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "open, request and reply took {:?} on a 10 s clock",
+        start.elapsed()
+    );
+    // Data alone waits for the clock.
+    (&b).write_all(b"xyz").unwrap();
+    let waited = Instant::now();
+    (&a).read_exact(&mut probe).unwrap();
+    assert_eq!(&probe, b"xyz");
+    assert!(
+        waited.elapsed() >= Duration::from_secs(5),
+        "data left before the clock ({:?})",
+        waited.elapsed()
+    );
+}
+
 #[test]
 fn large_write_splits_into_frames() {
     let p = pair(Caps::default());

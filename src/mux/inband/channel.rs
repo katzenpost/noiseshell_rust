@@ -151,7 +151,7 @@ impl Channel {
             input_seq: seq,
             output_offset: channel.queued,
         };
-        self.shared.enqueue(&mut state, &ack)
+        self.shared.enqueue_channel(&mut state, self.id, &ack)
     }
 
     /// Sends `eof`: this side writes no more. Reading still works.
@@ -172,7 +172,7 @@ impl Channel {
         let eof = Frame::Eof {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &eof)?;
+        self.shared.enqueue_channel(&mut state, self.id, &eof)?;
         self.shared.notify();
         Ok(())
     }
@@ -199,7 +199,7 @@ impl Channel {
         let eor = Frame::Eor {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &eor)?;
+        self.shared.enqueue_channel(&mut state, self.id, &eor)?;
         self.shared.notify();
         Ok(())
     }
@@ -226,7 +226,7 @@ impl Channel {
         let close = Frame::Close {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &close)?;
+        self.shared.enqueue_channel(&mut state, self.id, &close)?;
         self.shared.notify();
         Ok(())
     }
@@ -261,7 +261,7 @@ impl Channel {
             kind: kind.to_string(),
             params,
         };
-        self.shared.enqueue(&mut state, &request)?;
+        self.shared.enqueue_channel(&mut state, self.id, &request)?;
         loop {
             state.check_open()?;
             let channel = state.channels.get_mut(&self.id).ok_or(Error::Closed)?;
@@ -352,7 +352,7 @@ impl Channel {
                 bytes: chunk,
             },
         };
-        self.shared.enqueue(&mut state, &frame)?;
+        self.shared.enqueue_channel(&mut state, self.id, &frame)?;
         Ok(len)
     }
 
@@ -504,7 +504,8 @@ impl Request {
             ok,
             params,
         };
-        self.shared.enqueue(&mut state, &reply)
+        self.shared
+            .enqueue_channel(&mut state, self.channel_id, &reply)
     }
 }
 
@@ -540,7 +541,7 @@ impl Incoming {
         let mut state = self.shared.lock();
         state.check_open()?;
         let window = self.shared.policy.window;
-        let id = state.add_channel(OpenState::Open, window);
+        let id = state.add_channel(OpenState::Open, window, &self.channel_type);
         if let Some(channel) = state.channels.get_mut(&id) {
             channel.set_peer(self.peer_id, self.window);
             channel.has_handle = true;
@@ -550,7 +551,7 @@ impl Incoming {
             peer_ch: id,
             window,
         };
-        self.shared.enqueue(&mut state, &open_ok)?;
+        self.shared.enqueue_channel(&mut state, id, &open_ok)?;
         drop(state);
         Ok(Channel::new(
             Arc::clone(&self.shared),
