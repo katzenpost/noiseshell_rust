@@ -7,7 +7,7 @@ use std::path::Path;
 use noisesh::agent::client::{self, Client};
 use noisesh::agent::wire::Constraints;
 use noisesh::keyfile::{self, Key, MAX_PEM_SIZE};
-use zeroize::Zeroizing;
+use secrecy::{ExposeSecret, SecretString};
 
 use crate::cli::AddArgs;
 use crate::{Failure, lifetime};
@@ -22,7 +22,7 @@ fn dial() -> Result<Client, Failure> {
 
 /// The private part of a decrypted key.
 fn private_bytes(key: &Key) -> &[u8] {
-    &key.private
+    key.private.expose_secret()
 }
 
 /// `add`: decrypts the key file here, as ssh-add does, and sends the
@@ -63,7 +63,7 @@ fn load_and_decrypt(path: &Path) -> Result<Key, Failure> {
     }
     for _ in 0..MAX_PASSPHRASE_TRIES {
         let passphrase = read_passphrase(&format!("Enter passphrase for {}: ", path.display()))?;
-        match file.decrypt(passphrase.as_bytes()) {
+        match file.decrypt(passphrase.expose_secret().as_bytes()) {
             Ok(key) => return Ok(key),
             Err(keyfile::Error::Passphrase) => {}
             Err(e) => return Err(e.into()),
@@ -77,9 +77,9 @@ fn load_and_decrypt(path: &Path) -> Result<Key, Failure> {
 }
 
 /// Reads a passphrase from the controlling terminal.
-fn read_passphrase(prompt: &str) -> Result<Zeroizing<String>, Failure> {
+fn read_passphrase(prompt: &str) -> Result<SecretString, Failure> {
     rpassword::prompt_password(prompt)
-        .map(Zeroizing::new)
+        .map(SecretString::from)
         .map_err(|_| Failure::msg("no terminal to prompt on"))
 }
 
@@ -133,13 +133,13 @@ pub fn remove_all() -> Result<(), Failure> {
 /// `lock`.
 pub fn lock() -> Result<(), Failure> {
     let passphrase = read_passphrase("Lock passphrase: ")?;
-    dial()?.lock(passphrase.as_bytes())?;
+    dial()?.lock(passphrase.expose_secret().as_bytes())?;
     Ok(())
 }
 
 /// `unlock`.
 pub fn unlock() -> Result<(), Failure> {
     let passphrase = read_passphrase("Unlock passphrase: ")?;
-    dial()?.unlock(passphrase.as_bytes())?;
+    dial()?.unlock(passphrase.expose_secret().as_bytes())?;
     Ok(())
 }

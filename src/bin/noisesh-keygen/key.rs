@@ -1,11 +1,14 @@
 //! `noisesh-keygen key`: new, pub, passwd and fingerprint.
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use noisesh::config;
-use noisesh::keyfile::{self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind};
+use noisesh::keyfile::{
+    self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind, MAX_PEM_SIZE,
+};
+use secrecy::ExposeSecret;
 
 use crate::cli::{KdfArgs, KeyNewArgs, KeyPasswdArgs, NewPassphraseArgs, PassphraseArgs};
 use crate::passphrase::Source;
@@ -31,8 +34,13 @@ pub fn new(args: &KeyNewArgs, out: &mut impl Write) -> Result<(), Error> {
         Some(path) => path.clone(),
         None => default_key_path(&key.scheme)?,
     };
+    // Refuse before prompting: a passphrase typed for a key that is then
+    // not written is wasted, and the refusal reads like a hang.
+    let mut public_path = path.as_os_str().to_owned();
+    public_path.push(keyfile::PUBLIC_SUFFIX);
+    refuse_existing(&[&path, Path::new(&public_path)])?;
     let passphrase = current_passphrase(&args.passphrase).read(true, PROMPT)?;
-    let file = key.encrypt(&passphrase, kdf_params(&args.kdf))?;
+    let file = key.encrypt(passphrase.expose_secret(), kdf_params(&args.kdf))?;
     keyfile::save(&path, &file)?;
     let public_path = keyfile::save_public(&path, &file.header)?;
     writeln!(
@@ -55,7 +63,17 @@ pub fn public(path: &Path, out: &mut impl Write) -> Result<(), Error> {
 
 /// `key fingerprint`: of a private key file, or else of a public one.
 pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
-    let bytes = fs::read(path).map_err(|e| file_error(path, e))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_PEM_SIZE + 1).read_to_end(&mut bytes))
+        .map_err(|e| file_error(path, e))?;
+    if bytes.len() as u64 > MAX_PEM_SIZE {
+        return Err(keyfile::Error::Format(format!(
+            "{} exceeds {MAX_PEM_SIZE} bytes",
+            path.display()
+        ))
+        .into());
+    }
     if let Ok(file) = keyfile::File::from_pem(&bytes) {
         let header = &file.header;
         let mut line = format!("{} {}", header.fingerprint(), header.scheme);
@@ -87,9 +105,9 @@ pub fn passwd(args: &KeyPasswdArgs, out: &mut impl Write) -> Result<(), Error> {
     let path = &args.keyfile;
     let file = keyfile::load(path)?;
     let old = current_passphrase(&args.passphrase).read(false, PROMPT_OLD)?;
-    let key = file.decrypt(&old)?;
+    let key = file.decrypt(old.expose_secret())?;
     let new = new_passphrase(&args.new_passphrase).read(true, PROMPT_NEW)?;
-    let changed = key.encrypt(&new, kdf_params(&args.kdf))?;
+    let changed = key.encrypt(new.expose_secret(), kdf_params(&args.kdf))?;
 
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
@@ -100,6 +118,18 @@ pub fn passwd(args: &KeyPasswdArgs, out: &mut impl Write) -> Result<(), Error> {
         return Err(file_error(path, e));
     }
     writeln!(out, "passphrase changed: {}", path.display())?;
+    Ok(())
+}
+
+/// Fails for the first of `paths` that exists, a dangling link included.
+fn refuse_existing(paths: &[&Path]) -> Result<(), Error> {
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(file_error(path, e)),
+        }
+    }
     Ok(())
 }
 

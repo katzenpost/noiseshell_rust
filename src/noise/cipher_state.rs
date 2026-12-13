@@ -1,15 +1,17 @@
 //! The Noise `CipherState`: a key and a 64-bit nonce (Noise section 5.1).
 
+use secrecy::{ExposeSecret, SecretBox};
 use zeroize::Zeroizing;
 
 use super::{Error, KEY_SIZE, MAX_MESSAGE_SIZE, REKEY_NONCE, TAG_SIZE};
 use crate::protocol::Cipher;
 
 /// A key `k`, possibly empty, and a nonce `n` that increments on every
-/// successful operation. Each direction of each stream has its own.
+/// successful operation. Each direction of each stream has its own. The
+/// key is wiped when the state is dropped or rekeyed.
 pub struct CipherState {
     cipher: Cipher,
-    key: Option<Zeroizing<[u8; KEY_SIZE]>>,
+    key: Option<SecretBox<[u8; KEY_SIZE]>>,
     nonce: u64,
 }
 
@@ -26,9 +28,14 @@ impl CipherState {
 
     /// A state keyed with `key`, nonce 0.
     pub(crate) fn new(cipher: Cipher, key: &[u8; KEY_SIZE]) -> CipherState {
+        CipherState::keyed(cipher, secret_key(key))
+    }
+
+    /// A state that takes `key`, nonce 0.
+    pub(crate) fn keyed(cipher: Cipher, key: SecretBox<[u8; KEY_SIZE]>) -> CipherState {
         CipherState {
             cipher,
-            key: Some(Zeroizing::new(*key)),
+            key: Some(key),
             nonce: 0,
         }
     }
@@ -55,7 +62,9 @@ impl CipherState {
         if self.nonce == REKEY_NONCE {
             return Err(Error::NonceExhausted);
         }
-        let ciphertext = self.cipher.encrypt(key, self.nonce, ad, plaintext)?;
+        let ciphertext = self
+            .cipher
+            .encrypt(key.expose_secret(), self.nonce, ad, plaintext)?;
         self.nonce += 1;
         Ok(ciphertext)
     }
@@ -78,7 +87,9 @@ impl CipherState {
         if self.nonce == REKEY_NONCE {
             return Err(Error::NonceExhausted);
         }
-        let plaintext = self.cipher.decrypt(key, self.nonce, ad, ciphertext)?;
+        let plaintext = self
+            .cipher
+            .decrypt(key.expose_secret(), self.nonce, ad, ciphertext)?;
         self.nonce += 1;
         Ok(plaintext)
     }
@@ -90,10 +101,13 @@ impl CipherState {
             return;
         };
         let zeros = [0; KEY_SIZE];
-        if let Ok(sealed) = self.cipher.encrypt(key, REKEY_NONCE, &[], &zeros) {
-            let mut next = Zeroizing::new([0; KEY_SIZE]);
-            next.copy_from_slice(&sealed[..KEY_SIZE]);
-            self.key = Some(next);
+        // The ciphertext's first 32 bytes are the new key: wipe it too.
+        if let Ok(sealed) = self
+            .cipher
+            .encrypt(key.expose_secret(), REKEY_NONCE, &[], &zeros)
+        {
+            let sealed = Zeroizing::new(sealed);
+            self.key = Some(secret_key(&sealed));
             self.nonce = 0;
         }
     }
@@ -105,11 +119,32 @@ impl CipherState {
     }
 }
 
+/// A copy of `key` in a box of its own, written in place so that no copy
+/// is left on the stack.
+pub(crate) fn secret_key(key: &[u8]) -> SecretBox<[u8; KEY_SIZE]> {
+    SecretBox::init_with_mut(|boxed: &mut [u8; KEY_SIZE]| boxed.copy_from_slice(&key[..KEY_SIZE]))
+}
+
 impl std::fmt::Debug for CipherState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CipherState")
             .field("cipher", &self.cipher)
             .field("nonce", &self.nonce)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assert_wiped_on_drop;
+
+    #[test]
+    fn the_key_is_wiped_on_drop_and_left_out_of_debug() {
+        let mut state = CipherState::new(Cipher::ChaChaPoly, &[0x5a; KEY_SIZE]);
+        assert_wiped_on_drop(state.key.as_ref().unwrap());
+        assert!(!format!("{state:?}").contains("90"), "{state:?}");
+        state.rekey();
+        assert_wiped_on_drop(state.key.as_ref().unwrap());
     }
 }

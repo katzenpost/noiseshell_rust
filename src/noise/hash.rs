@@ -1,13 +1,14 @@
 //! The Noise hash functions: HASH, HMAC-HASH and HKDF (Noise section 4.3).
 
 use blake2::{Blake2b512, Blake2s256, Digest};
+use secrecy::{ExposeSecret, SecretSlice};
 use sha2::{Sha256, Sha512};
 use zeroize::Zeroizing;
 
 use crate::protocol::Hash;
 
 /// Key material, zeroed on drop.
-pub(crate) type Secret = Zeroizing<Vec<u8>>;
+pub(crate) type Secret = SecretSlice<u8>;
 
 impl Hash {
     /// HASHLEN: the output size in bytes.
@@ -50,14 +51,16 @@ impl Hash {
         let mut inner_input: Vec<&[u8]> = vec![&inner_pad];
         inner_input.extend_from_slice(parts);
         let inner = Zeroizing::new(self.digest(&inner_input));
-        Zeroizing::new(self.digest(&[&outer_pad, &inner]))
+        // digest's Vec has no spare capacity, so boxing it does not copy.
+        Secret::from(self.digest(&[&outer_pad, &inner]))
     }
 
     /// `HKDF(chaining_key, input_key_material, 2)`.
     pub(crate) fn hkdf2(self, chaining_key: &[u8], input_key_material: &[u8]) -> (Secret, Secret) {
         let temp_key = self.hmac(chaining_key, &[input_key_material]);
-        let output1 = self.hmac(&temp_key, &[&[1]]);
-        let output2 = self.hmac(&temp_key, &[&output1, &[2]]);
+        let temp_key = temp_key.expose_secret();
+        let output1 = self.hmac(temp_key, &[&[1]]);
+        let output2 = self.hmac(temp_key, &[output1.expose_secret(), &[2]]);
         (output1, output2)
     }
 
@@ -68,9 +71,10 @@ impl Hash {
         input_key_material: &[u8],
     ) -> (Secret, Secret, Secret) {
         let temp_key = self.hmac(chaining_key, &[input_key_material]);
-        let output1 = self.hmac(&temp_key, &[&[1]]);
-        let output2 = self.hmac(&temp_key, &[&output1, &[2]]);
-        let output3 = self.hmac(&temp_key, &[&output2, &[3]]);
+        let temp_key = temp_key.expose_secret();
+        let output1 = self.hmac(temp_key, &[&[1]]);
+        let output2 = self.hmac(temp_key, &[output1.expose_secret(), &[2]]);
+        let output3 = self.hmac(temp_key, &[output2.expose_secret(), &[3]]);
         (output1, output2, output3)
     }
 }

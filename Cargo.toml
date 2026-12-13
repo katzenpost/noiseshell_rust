@@ -9,12 +9,12 @@ readme = "README.md"
 publish = false
 
 [dependencies]
-aes-gcm = "0.11.1"
-argon2 = "0.6.0"
+aes-gcm = { version = "0.11.1", features = ["zeroize"] }
+argon2 = { version = "0.6.0", features = ["zeroize"] }
 base64 = "0.23.1"
-blake2 = "0.11.0"
+blake2 = { version = "0.11.0", features = ["zeroize"] }
 blake2b_simd = "1.0.5"
-chacha20poly1305 = "0.11.0"
+chacha20poly1305 = { version = "0.11.0", features = ["zeroize"] }
 clap = { version = "4.6.10", features = ["derive"] }
 clap_complete = "4.6.12"
 getrandom = { version = "0.4.4", features = ["sys_rng"] }
@@ -25,7 +25,7 @@ pem = "4.0.0"
 rpassword = "7.5.5"
 secrecy = "0.10.3"
 serde = { version = "1.0.230", features = ["derive"] }
-sha2 = "0.11.3"
+sha2 = { version = "0.11.3", features = ["zeroize"] }
 thiserror = "2.0.21"
 toml = "1.2.3"
 zeroize = "1.9.2"

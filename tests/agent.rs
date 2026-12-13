@@ -49,7 +49,7 @@ fn generate(kind: KeyKind, scheme: &str) -> Key {
 
 /// A key's private part.
 fn private(key: &Key) -> &[u8] {
-    &key.private
+    key.private.expose_secret()
 }
 
 fn add(store: &Store, key: &Key, constraints: Constraints) -> Result<String, Error> {

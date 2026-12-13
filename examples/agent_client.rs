@@ -19,6 +19,7 @@ use noisesh::agent::client::{self, Client};
 use noisesh::agent::wire::{Binding, Constraints, IdentityInfo};
 use noisesh::keyfile::{self, Key};
 use noisesh::schemes;
+use secrecy::ExposeSecret;
 
 const XX: &str = "Noise_XX_x25519_ChaChaPoly_BLAKE2b";
 const ALLOWED: &str = "allowed.example:22";
@@ -62,7 +63,7 @@ fn expect_err<T>(result: std::result::Result<T, impl std::fmt::Display>, want: &
 
 /// A key's private part.
 fn private(key: &Key) -> &[u8] {
-    &key.private
+    key.private.expose_secret()
 }
 
 fn load(path: &Path) -> Result<Key> {

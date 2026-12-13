@@ -24,6 +24,7 @@ pub mod wire;
 use std::sync::Arc;
 
 use hpqc::{SecretBytes, kem, nike};
+use secrecy::ExposeSecret;
 
 use crate::keyfile::{Key, KeyKind};
 use crate::schemes;
@@ -127,7 +128,7 @@ pub fn soft_key(key: &Key) -> Result<StaticKey, BackendError> {
         KeyKind::Nike => {
             let scheme = schemes::nike(&key.scheme).ok_or_else(|| unknown(key))?;
             let private = scheme
-                .private_key_from_bytes(&key.private)
+                .private_key_from_bytes(key.private.expose_secret())
                 .map_err(load_failed)?;
             StaticKey::Nike(Box::new(SoftNike {
                 public: private.public_key().to_bytes(),
@@ -137,7 +138,9 @@ pub fn soft_key(key: &Key) -> Result<StaticKey, BackendError> {
         }
         KeyKind::Kem => {
             let scheme = schemes::kem(&key.scheme).ok_or_else(|| unknown(key))?;
-            let private = scheme.derive_key(&key.private).map_err(load_failed)?;
+            let private = scheme
+                .derive_key(key.private.expose_secret())
+                .map_err(load_failed)?;
             StaticKey::Kem(Box::new(SoftKem {
                 public: private.public_key().to_bytes(),
                 scheme,
