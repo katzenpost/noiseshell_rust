@@ -4,6 +4,8 @@
 
 use std::path::PathBuf;
 
+pub mod filemode;
+
 /// Reads a file under `testdata/`.
 pub fn testdata(name: &str) -> String {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -22,19 +22,35 @@
 //! family as the mutators; from rsync the file-list-first idea as the
 //! `tree` operation.
 //!
-//! This module has the wire format so far: [`wire`], the frames and the
-//! params and result of every operation, byte-identical to Go's `filemode`
-//! package. Waiting calls will take a [`Cancel`], this crate's stand-in for
-//! Go's `context.Context`.
+//! The pieces:
+//!
+//! - [`wire`]: the frames and the params and result of every operation,
+//!   byte-identical to Go's `filemode` package.
+//! - [`Server`]: one channel's server as a state machine that takes a
+//!   request and emits replies, and [`serve`], the loop that drives it over
+//!   a [`Transport`].
+//! - [`Client`]: drives one channel; requests are pipelined and replies
+//!   matched by id.
+//!
+//! Waiting calls take a [`Cancel`], this crate's stand-in for Go's
+//! `context.Context`.
 
+mod attrs;
 mod cancel;
+mod client;
 mod error;
+mod server;
+mod sys;
+mod transport;
 pub mod wire;
 
 use std::time::Duration;
 
 pub use cancel::Cancel;
+pub use client::{Client, Pending, split_path};
 pub use error::{Error, code_name};
+pub use server::{Options, Server, serve};
+pub use transport::Transport;
 
 /// A client-visible handle id. [`ROOT_HANDLE`] is the permitted root
 /// directory, open on every channel; the client may pre-choose the id of any
@@ -142,6 +158,17 @@ pub const ACCESS_EXCL: u32 = 1 << 5;
 pub const ACCESS_DIRECTORY: u32 = 1 << 6;
 /// `openat` access bit: refuse a symlink as the name.
 pub const ACCESS_NO_FOLLOW: u32 = 1 << 7;
+/// Every defined access bit; others are `invalid_parameter`.
+const ACCESS_KNOWN: u32 = ACCESS_READ
+    | ACCESS_WRITE
+    | ACCESS_APPEND
+    | ACCESS_CREATE
+    | ACCESS_TRUNCATE
+    | ACCESS_EXCL
+    | ACCESS_DIRECTORY
+    | ACCESS_NO_FOLLOW;
+/// The access bits that make an `openat` a writing operation.
+const ACCESS_WRITES: u32 = ACCESS_WRITE | ACCESS_APPEND | ACCESS_CREATE | ACCESS_TRUNCATE;
 
 /// `unlinkat` flag: remove a directory (rmdir) instead of a file.
 pub const UNLINK_REMOVE_DIR: u32 = 1 << 0;
@@ -320,6 +347,9 @@ pub const MAX_TREE_DEPTH: u32 = 64;
 pub const DEFAULT_PAGE_BUDGET: u32 = 64 * 1024;
 /// The largest page budget a request may name.
 pub const MAX_PAGE_BUDGET: u32 = 1024 * 1024;
+/// How many entries the server reads from the OS at a time while filling a
+/// page.
+const READDIR_BATCH: usize = 128;
 /// The room beyond `max_read` or `max_write` allowed for a frame's maps,
 /// integers and strings.
 const FRAME_OVERHEAD: usize = 4096;
@@ -329,6 +359,8 @@ pub const MAX_FRAME: usize = DEFAULT_MAX_WRITE as usize + FRAME_OVERHEAD;
 const FRAME_HEADER_SIZE: usize = 4;
 /// The most entries one page may carry on decode.
 const MAX_ENTRIES_PER_PAGE: u64 = 65536;
+/// The `copy_data` buffer of the read/write loop.
+const COPY_CHUNK: usize = 1024 * 1024;
 /// The most one `copy_data` copies; 0 in the request means to the end and
 /// is capped here too.
 pub const MAX_COPY: u64 = 1 << 40;
@@ -356,6 +388,14 @@ pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
 pub const ROOT_HOME: &str = "~";
 /// Starts a `[file]` root relative to the home directory.
 pub const ROOT_HOME_PREFIX: &str = "~/";
+
+/// The id of the server's unsolicited hello reply.
+const HELLO_ID: u32 = 0;
+
+/// The permission, setuid, setgid and sticky bits.
+const MODE_BITS: u32 = 0o7777;
+/// The size `st_blocks` counts in (POSIX: 512 bytes).
+const BLOCK_UNIT: u64 = 512;
 
 /// Whether `name` is exactly one directory entry: non-empty, at most
 /// [`MAX_NAME_LEN`] bytes, not `.` or `..`, without `/` or NUL. The server

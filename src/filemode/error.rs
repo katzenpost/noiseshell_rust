@@ -151,3 +151,78 @@ pub fn code_name(code: u32) -> String {
     };
     name.to_string()
 }
+
+/// A server's refusal of one request: the code and message of its error
+/// reply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Fail {
+    pub(super) code: u32,
+    pub(super) msg: String,
+}
+
+impl Fail {
+    pub(super) fn new(code: u32, msg: impl Into<String>) -> Fail {
+        Fail {
+            code,
+            msg: msg.into(),
+        }
+    }
+
+    /// The reply when a symlink would lead above the root.
+    pub(super) fn escape() -> Fail {
+        Fail::new(CODE_PERMISSION_DENIED, "path escapes the permitted root")
+    }
+}
+
+impl From<Errno> for Fail {
+    fn from(e: Errno) -> Fail {
+        Fail::new(code_of(e), errno_text(e))
+    }
+}
+
+impl From<io::Error> for Fail {
+    fn from(e: io::Error) -> Fail {
+        match e.raw_os_error() {
+            Some(raw) => Fail::from(Errno::from_raw_os_error(raw)),
+            None => Fail::new(CODE_FAILURE, e.to_string()),
+        }
+    }
+}
+
+/// Maps an OS error to a reply code.
+pub(super) fn code_of(e: Errno) -> u32 {
+    match e {
+        Errno::NOENT => CODE_NO_SUCH_FILE,
+        Errno::ACCESS | Errno::PERM => CODE_PERMISSION_DENIED,
+        Errno::EXIST => CODE_FILE_ALREADY_EXISTS,
+        Errno::NOTEMPTY => CODE_DIR_NOT_EMPTY,
+        Errno::NOTDIR => CODE_NOT_A_DIRECTORY,
+        Errno::ISDIR => CODE_FILE_IS_A_DIRECTORY,
+        // FreeBSD reports O_NOFOLLOW on a symlink as EMLINK.
+        Errno::LOOP | Errno::MLINK => CODE_LINK_LOOP,
+        Errno::NOSPC => CODE_NO_SPACE,
+        Errno::DQUOT => CODE_QUOTA_EXCEEDED,
+        Errno::ROFS => CODE_WRITE_PROTECT,
+        Errno::BADF => CODE_INVALID_HANDLE,
+        Errno::INVAL => CODE_INVALID_PARAMETER,
+        Errno::NAMETOOLONG => CODE_INVALID_FILENAME,
+        Errno::NXIO | Errno::NODEV => CODE_NO_MEDIA,
+        Errno::OPNOTSUPP | Errno::NOSYS => CODE_OP_UNSUPPORTED,
+        _ => CODE_FAILURE,
+    }
+}
+
+/// The errno text as Go spells it: the C library's message with a lower
+/// case first letter and no "(os error N)".
+pub(super) fn errno_text(e: Errno) -> String {
+    let text = io::Error::from_raw_os_error(e.raw_os_error()).to_string();
+    let text = match text.rfind(" (os error ") {
+        Some(at) => &text[..at],
+        None => &text,
+    };
+    let mut chars = text.chars();
+    match chars.next() {
+        Some(first) => first.to_lowercase().chain(chars).collect(),
+        None => String::new(),
+    }
+}
