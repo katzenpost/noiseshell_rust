@@ -167,3 +167,5 @@ jobs:
           cache: false
       - name: Test vectors match the Go implementation
         run: interop/vectors.sh "$RUNNER_TEMP/noiseshell_go_predict"
+      - name: Predictive echo, echo_ack and roaming across the implementations
+        run: interop/predict-interop.sh "$RUNNER_TEMP/noiseshell_go_predict"

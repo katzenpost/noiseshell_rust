@@ -31,6 +31,8 @@ session() {
 	"$keygen" key new --kind "$kind" --scheme "$scheme" --out "$work/rust-$rust_role-$kind-$scheme" \
 		--no-passphrase --kdf-memory 1024 --kdf-time 1 >/dev/null
 
+	# The previous peer's "listening" line must not be read as this one's.
+	rm -f "$work/go.out"
 	"$work/go-peer" "$go_role" "$protocol" "$work/go-$go_role-$kind-$scheme" >"$work/go.out" &
 	go_pid=$!
 	while ! grep -q '^listening' "$work/go.out" 2>/dev/null; do sleep 0.1; done
