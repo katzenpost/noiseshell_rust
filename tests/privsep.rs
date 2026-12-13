@@ -9,13 +9,13 @@
 mod common;
 
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::e2e::{
-    CLASSICAL, Fixture, PQ, Proto, privsep_runnable, run_daemon, rust, sandbox_toml, sandboxed_os,
-    setup_server, start, start_mode,
+    CLASSICAL, Fixture, PQ, Proto, privsep_runnable, run_daemon, rust, sandboxed_os, setup_server,
+    start, start_mode,
 };
 
 /// How long a refused configuration may take to fail.
@@ -235,7 +235,7 @@ fn no_privsep_still_serves() {
 /// devices, kernel queues).
 #[cfg(target_os = "freebsd")]
 fn descriptors(pid: i32) -> Vec<(String, String)> {
-    let out = Command::new("procstat")
+    let out = std::process::Command::new("procstat")
         .args(["--libxo", "json", "-f", &pid.to_string()])
         .output()
         .unwrap();
@@ -319,7 +319,7 @@ fn the_roles_hold_no_files() {
 /// procstat's credential flags show `C` for a process in capability mode.
 #[cfg(target_os = "freebsd")]
 fn in_capability_mode(pid: i32) -> bool {
-    let out = Command::new("procstat")
+    let out = std::process::Command::new("procstat")
         .args(["--libxo", "json", "-s", &pid.to_string()])
         .output()
         .unwrap();
@@ -374,7 +374,7 @@ fn capsicum_quic_is_partial() {
         "{stderr}"
     );
     assert_eq!(
-        sandbox_toml("quic", false),
+        common::e2e::sandbox_toml("quic", false),
         "sandbox_allow_partial = [\"transport-quic\"]\n"
     );
     let f = privsep("quic", CLASSICAL).unwrap();

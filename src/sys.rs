@@ -746,8 +746,10 @@ pub mod linux {
 /// a sandboxed role among them, which could then open files through a
 /// leaked directory. `close_range` with `CLOSE_RANGE_CLOEXEC` where the
 /// kernel has it (FreeBSD 13.1, Linux 5.11), else each descriptor up to
-/// the open-files limit in turn.
+/// the open-files limit (at most 65536, should the limit be unbounded) in
+/// turn.
 pub fn cloexec_inherited() {
+    const SWEEP_MAX: i32 = 1 << 16;
     if cloexec_range() {
         return;
     }
@@ -757,7 +759,7 @@ pub fn cloexec_inherited() {
     };
     // SAFETY: getrlimit writes the struct, which is valid.
     let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
-        i32::try_from(limit.rlim_cur).unwrap_or(i32::MAX)
+        i32::try_from(limit.rlim_cur).map_or(SWEEP_MAX, |n| n.min(SWEEP_MAX))
     } else {
         1024
     };
