@@ -1,7 +1,7 @@
 //! `noisesh-keygen key`: new, pub, passwd and fingerprint.
 
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use noisesh::config;
@@ -33,6 +33,11 @@ pub fn new(args: &KeyNewArgs, out: &mut impl Write) -> Result<(), Error> {
         Some(path) => path.clone(),
         None => default_key_path(&key.scheme)?,
     };
+    // Refuse before prompting: a passphrase typed for a key that is then
+    // not written is wasted, and the refusal reads like a hang.
+    let mut public_path = path.as_os_str().to_owned();
+    public_path.push(keyfile::PUBLIC_SUFFIX);
+    refuse_existing(&[&path, Path::new(&public_path)])?;
     let passphrase = current_passphrase(&args.passphrase).read(true, PROMPT)?;
     let file = key.encrypt(&passphrase, kdf_params(&args.kdf))?;
     keyfile::save(&path, &file)?;
@@ -112,6 +117,18 @@ pub fn passwd(args: &KeyPasswdArgs, out: &mut impl Write) -> Result<(), Error> {
         return Err(file_error(path, e));
     }
     writeln!(out, "passphrase changed: {}", path.display())?;
+    Ok(())
+}
+
+/// Fails for the first of `paths` that exists, a dangling link included.
+fn refuse_existing(paths: &[&Path]) -> Result<(), Error> {
+    for path in paths {
+        match fs::symlink_metadata(path) {
+            Ok(_) => return Err(file_error(path, io::ErrorKind::AlreadyExists.into())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(file_error(path, e)),
+        }
+    }
     Ok(())
 }
 

@@ -325,6 +325,35 @@ fn key_new_rejects_bad_arguments() {
     }
 }
 
+/// `key new` refuses an existing key or `.pub` before it reads a
+/// passphrase: here a missing passphrase file is never opened.
+#[test]
+fn key_new_refuses_an_existing_key_before_the_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let missing = dir.path().join("no-such-passphrase");
+    for existing in [out.clone(), dir.path().join("k.pub")] {
+        fs::write(&existing, b"").unwrap();
+        let stderr = fail(&with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "nike",
+            "--scheme",
+            "x25519",
+            "--out",
+            path(&out),
+            "--passphrase-file",
+            path(&missing),
+        ]));
+        assert!(
+            stderr.contains(path(&existing)) && stderr.contains("exists"),
+            "{stderr}"
+        );
+        fs::remove_file(&existing).unwrap();
+    }
+}
+
 /// `key fingerprint` reads no more of a file than `keyfile::load` would.
 #[test]
 fn fingerprint_refuses_an_oversized_file() {
