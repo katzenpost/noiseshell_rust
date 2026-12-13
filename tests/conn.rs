@@ -62,6 +62,7 @@ impl Server {
         let authorizer = FileAuthorizer {
             user: "d".into(),
             path: self.authorized_path(),
+            uid: None,
         };
         conn::accept(
             c,
@@ -207,15 +208,16 @@ fn policies(transport_name: &str, listen: &str) {
         .unwrap_err();
     assert!(matches!(err, Error::KeyScheme(_)), "{err}");
 
-    // An unauthorized key or another user: the server closes without a
-    // word and the client's first open fails.
+    // An unauthorized key or another user: the server answers with one
+    // refused record, without a reason, and the client's mux fails with
+    // it.
     let stranger = Key::generate(KeyKind::Nike, "x25519").unwrap();
     for (key, user) in [(&stranger, "d"), (&id, "root")] {
         let (client, server) = s.connect(key, user, Some(&known), HostKeyPolicy::Strict, None);
         assert!(matches!(server, Err(Error::NotAuthorized(_))));
-        if let Ok(client) = client {
-            assert!(client.mux.open("session", Vec::new(), WAIT).is_err());
-        }
+        let client = client.unwrap();
+        let err = client.mux.open("session", Vec::new(), WAIT).unwrap_err();
+        assert_eq!(err, noisesh::mux::Error::Refused, "{transport_name}");
     }
 }
 

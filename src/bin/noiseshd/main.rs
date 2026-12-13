@@ -308,6 +308,7 @@ fn parent(cli: &Cli) -> Result<(), Error> {
         authorizer: FileAuthorizer {
             user: user.name.clone(),
             path: authorized,
+            uid: Some(noisesh::sys::uid()),
         },
         session: ServerOptions {
             user: user.name.clone(),

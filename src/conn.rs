@@ -12,6 +12,7 @@ use hpqc::SecretBytes;
 
 use crate::agent::{BackendError, KemBackend, NikeBackend, StaticKey};
 use crate::config::{self, KnownHost, KnownHostsFile};
+use crate::frame::Frame;
 use crate::keyfile::fingerprint;
 use crate::log::Logger;
 use crate::mux::{Caps, Mux};
@@ -25,6 +26,11 @@ pub const HANDSHAKE_TIMEOUT_MIN: Duration = Duration::from_secs(10);
 /// The handshake deadline is the transport's RTT hint times this, so a
 /// pqXX handshake over Tor is not cut short.
 pub const HANDSHAKE_RTT_FACTOR: u32 = 60;
+/// How long a server keeps a refused connection open for the client to
+/// read the `refused` record and hang up.
+pub const REFUSED_LINGER: Duration = Duration::from_secs(5);
+/// The scratch buffer [`Pending::refuse`] drains the client with.
+const LINGER_READ_SIZE: usize = 1024;
 /// How long a dial may take: Tor builds circuits slowly.
 pub const DIAL_TIMEOUT: Duration = Duration::from_secs(60);
 /// The `-o` key of the host key policy.
@@ -72,6 +78,15 @@ pub enum Error {
     /// A pinned or configured key is for another scheme than the protocol.
     #[error("conn: key scheme does not match the protocol instance: {0}")]
     KeyScheme(String),
+    /// An authorized file, or its directory, is owned by someone other
+    /// than the user or root, or is group or world writable (sshd's
+    /// StrictModes). The file is ignored, so the login is refused.
+    #[error("conn: authorized file ignored: bad ownership or modes: {0}")]
+    StrictModes(String),
+    /// The requested account does not exist; reported to the client
+    /// exactly like [`Error::NotAuthorized`].
+    #[error("conn: no such user: {0}")]
+    NoSuchUser(String),
     /// The client key may not log in as the requested user.
     #[error("conn: client key is not authorized for the requested user: {0}")]
     NotAuthorized(String),
@@ -214,15 +229,18 @@ pub trait Authorizer: Send + Sync {
     fn authorize(&self, user: &str, scheme: &str, key: &[u8]) -> Result<(), Error>;
 }
 
-/// The `authorized.toml` authorizer for one account: this phase serves
-/// only the server's own user, so a request for any other is refused
-/// before the file is read.
+/// The `authorized.toml` authorizer for one account: a server that runs
+/// unprivileged serves only its own user, so a request for any other is
+/// refused before the file is read.
 #[derive(Debug, Clone)]
 pub struct FileAuthorizer {
     /// The only account that may be requested.
     pub user: String,
     /// That user's authorized.toml.
     pub path: PathBuf,
+    /// The account's uid for the strict-modes check; none skips the
+    /// ownership part of the check (tests).
+    pub uid: Option<u32>,
 }
 
 impl Authorizer for FileAuthorizer {
@@ -233,14 +251,129 @@ impl Authorizer for FileAuthorizer {
                 self.user
             )));
         }
-        if !config::load_authorized(&self.path)?.authorized(scheme, key) {
-            return Err(Error::NotAuthorized(format!(
-                "{} {scheme} for {user}",
-                fingerprint(scheme, key)
-            )));
-        }
-        Ok(())
+        authorize_file(&self.path, self.uid, user, scheme, key)
     }
+}
+
+/// Serves every account on the host: a privileged server looks the user
+/// up and reads, in order, the operator's
+/// `/etc/noisesh/authorized.d/<user>.toml` if it exists, else the user's
+/// own `<home>/.config/noisesh/authorized.toml`. Both pass
+/// [`strict_modes`] first.
+#[derive(Debug, Clone, Default)]
+pub struct UserAuthorizer {
+    /// The operator's directory of `<user>.toml` files; empty is
+    /// `/etc/noisesh/authorized.d`.
+    pub system_dir: PathBuf,
+}
+
+impl UserAuthorizer {
+    /// Looks the account up, so a caller can spawn as it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NoSuchUser`] for a name that cannot name a file or
+    /// has no password database entry.
+    pub fn user(&self, name: &str) -> Result<crate::user::Account, Error> {
+        config::system_authorized_path(name).map_err(|e| Error::NoSuchUser(e.to_string()))?;
+        crate::user::account(name).ok_or_else(|| Error::NoSuchUser(format!("unknown user {name}")))
+    }
+
+    fn system_path(&self, name: &str) -> Result<PathBuf, Error> {
+        let path =
+            config::system_authorized_path(name).map_err(|e| Error::NoSuchUser(e.to_string()))?;
+        if self.system_dir.as_os_str().is_empty() {
+            return Ok(path);
+        }
+        Ok(self.system_dir.join(path.file_name().unwrap_or_default()))
+    }
+}
+
+impl Authorizer for UserAuthorizer {
+    fn authorize(&self, name: &str, scheme: &str, key: &[u8]) -> Result<(), Error> {
+        let account = self.user(name)?;
+        let system = self.system_path(name)?;
+        match std::fs::symlink_metadata(&system) {
+            Ok(_) => return authorize_file(&system, Some(account.uid), name, scheme, key),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        authorize_file(
+            &config::user_authorized_path(&account.home),
+            Some(account.uid),
+            name,
+            scheme,
+            key,
+        )
+    }
+}
+
+/// Applies [`strict_modes`] to the authorized file and reads it (a
+/// missing file is an empty set), then looks for the key.
+fn authorize_file(
+    path: &std::path::Path,
+    uid: Option<u32>,
+    user: &str,
+    scheme: &str,
+    key: &[u8],
+) -> Result<(), Error> {
+    strict_modes(path, uid)?;
+    if !config::load_authorized(path)?.authorized(scheme, key) {
+        return Err(Error::NotAuthorized(format!(
+            "{} {scheme} for {user}",
+            fingerprint(scheme, key)
+        )));
+    }
+    Ok(())
+}
+
+/// The permission bits [`strict_modes`] rejects.
+const GROUP_WORLD_WRITABLE: u32 = 0o022;
+
+/// sshd's StrictModes check on an authorized file before it is trusted:
+/// the file (when it exists) and its directory must be owned by `uid` or
+/// by root and be neither group nor world writable, and the file must be a
+/// regular file, not a symlink. No uid skips the ownership check.
+///
+/// # Errors
+///
+/// Returns [`Error::StrictModes`], or the error of a failing `lstat`.
+pub fn strict_modes(path: &std::path::Path, uid: Option<u32>) -> Result<(), Error> {
+    let dir = path.parent().unwrap_or(std::path::Path::new("."));
+    check_modes(dir, uid, true)?;
+    check_modes(path, uid, false)
+}
+
+fn check_modes(path: &std::path::Path, uid: Option<u32>, want_dir: bool) -> Result<(), Error> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let shown = path.display();
+    let mode = meta.mode() & 0o7777;
+    if want_dir && !meta.is_dir() {
+        return Err(Error::StrictModes(format!("{shown} is not a directory")));
+    }
+    if !want_dir && !meta.file_type().is_file() {
+        return Err(Error::StrictModes(format!("{shown} is not a regular file")));
+    }
+    if mode & GROUP_WORLD_WRITABLE != 0 {
+        return Err(Error::StrictModes(format!(
+            "{shown} is group or world writable ({mode:04o})"
+        )));
+    }
+    if let Some(uid) = uid
+        && meta.uid() != uid
+        && meta.uid() != 0
+    {
+        return Err(Error::StrictModes(format!(
+            "{shown} is owned by uid {}, not {uid} or root",
+            meta.uid()
+        )));
+    }
+    Ok(())
 }
 
 /// The handshake deadline for a transport.
@@ -442,22 +575,44 @@ pub struct Server {
     pub client_key: Vec<u8>,
 }
 
-/// Runs the responder handshake on an accepted connection, reads the
-/// hello and authorizes the client. On any failure the connection is
-/// closed without a word, as the spec requires.
+/// A connection whose handshake completed and whose hello was read: the
+/// client's identity and requested account are known, the decision is
+/// not yet made. [`Pending::server`] or [`Pending::refuse`] ends the
+/// state; dropping it closes the connection.
+#[derive(Debug)]
+pub struct Pending {
+    /// The handshake's result.
+    pub session: noise::Session,
+    /// The connection.
+    pub conn: transport::Conn,
+    /// The transport's characteristics.
+    pub caps: Caps,
+    /// The requested account.
+    pub user: String,
+    /// The client's static public key.
+    pub client_key: Vec<u8>,
+    /// The client key's scheme (the protocol's).
+    pub scheme: String,
+}
+
+/// Runs the responder handshake on an accepted connection and reads the
+/// hello. On failure the connection is closed without a word. The
+/// authorizer is not consulted: the caller decides and calls
+/// [`Pending::server`] or [`Pending::refuse`].
 ///
 /// # Errors
 ///
-/// Returns the handshake's errors, [`Error::Hello`] and the authorizer's
-/// refusal.
-pub fn accept(mut conn: transport::Conn, opts: AcceptOptions<'_>) -> Result<Server, Error> {
-    let remote = conn.remote_addr();
+/// Returns the handshake's errors and [`Error::Hello`].
+pub fn accept_handshake(
+    mut conn: transport::Conn,
+    protocol: &Protocol,
+    host_key: &Arc<StaticKey>,
+) -> Result<Pending, Error> {
     let fail = |conn: &transport::Conn, e: Error| {
         conn.close();
         Err(e)
     };
-    let handshake = match Handshake::responder(opts.protocol, share(opts.host_key), conn.binding())
-    {
+    let handshake = match Handshake::responder(protocol, share(host_key), conn.binding()) {
         Ok(h) => h,
         Err(e) => return fail(&conn, e.into()),
     };
@@ -479,32 +634,100 @@ pub fn accept(mut conn: transport::Conn, opts: AcceptOptions<'_>) -> Result<Serv
         Ok(h) => h,
         Err(e) => return fail(&conn, Error::Hello(e.to_string())),
     };
-    let scheme = opts.protocol.scheme_name();
     let client_key = session.peer_static.clone();
-    let fp = fingerprint(scheme, &client_key);
-    if let Err(e) = opts.authorizer.authorize(&hello.user, scheme, &client_key) {
+    Ok(Pending {
+        session,
+        conn,
+        caps,
+        user: hello.user,
+        client_key,
+        scheme: protocol.scheme_name().to_string(),
+    })
+}
+
+impl Pending {
+    /// Starts the authenticated connection's multiplexer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the mux cannot start; the connection is closed.
+    pub fn server(self) -> Result<Server, Error> {
+        let Pending {
+            session,
+            conn,
+            caps,
+            user,
+            client_key,
+            ..
+        } = self;
+        let mux = conn.into_mux(session)?;
+        Ok(Server {
+            mux,
+            caps,
+            user,
+            client_key,
+        })
+    }
+
+    /// Tells the client it is not authorized, with one `refused` record
+    /// under the session's send key and no reason, then waits up to
+    /// [`REFUSED_LINGER`] for the client to hang up (so the record is not
+    /// lost in a transport close racing it), and closes the connection.
+    /// The session's keys are wiped as it drops.
+    pub fn refuse(self) {
+        let Pending {
+            mut session,
+            mut conn,
+            ..
+        } = self;
+        let sent = Frame::Refused
+            .encode()
+            .ok()
+            .map(|frame| crate::mux::inband::batch::encode(&[frame]))
+            .and_then(|batch| session.send.encrypt(&[], &batch).ok())
+            .is_some_and(|record| noise::write_record(&mut conn, &record).is_ok());
+        if sent && conn.set_timeout(Some(REFUSED_LINGER)).is_ok() {
+            let mut buf = [0u8; LINGER_READ_SIZE];
+            while matches!(io::Read::read(&mut conn, &mut buf), Ok(n) if n > 0) {}
+        }
+        conn.close();
+    }
+}
+
+/// Runs the responder handshake on an accepted connection, reads the
+/// hello and authorizes the client. On a failed handshake the connection
+/// is closed without a word, as the spec requires; a client the
+/// authorizer refuses is told so with a `refused` record first.
+///
+/// # Errors
+///
+/// Returns the handshake's errors, [`Error::Hello`] and the authorizer's
+/// refusal.
+pub fn accept(conn: transport::Conn, opts: AcceptOptions<'_>) -> Result<Server, Error> {
+    let remote = conn.remote_addr();
+    let pending = accept_handshake(conn, opts.protocol, opts.host_key)?;
+    let fp = fingerprint(&pending.scheme, &pending.client_key);
+    if let Err(e) = opts
+        .authorizer
+        .authorize(&pending.user, &pending.scheme, &pending.client_key)
+    {
         opts.log.warn(
             "refused",
             &[
-                ("user", &hello.user),
+                ("user", &pending.user),
                 ("key", &fp),
                 ("remote", &remote),
                 ("err", &e),
             ],
         );
-        return fail(&conn, e);
+        pending.refuse();
+        return Err(e);
     }
     opts.log.info(
         "authenticated",
-        &[("user", &hello.user), ("key", &fp), ("remote", &remote)],
+        &[("user", &pending.user), ("key", &fp), ("remote", &remote)],
     );
-    let mux = conn.into_mux(session)?;
-    Ok(Server {
-        mux,
-        caps,
-        user: hello.user,
-        client_key,
-    })
+    pending.server()
 }
 
 /// A handle on a shared static key, for one handshake.
