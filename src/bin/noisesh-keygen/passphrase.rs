@@ -3,9 +3,11 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 
+use secrecy::{ExposeSecret, SecretSlice};
 use zeroize::Zeroizing;
 
 /// The longest passphrase read from a file or descriptor.
@@ -44,22 +46,22 @@ pub struct Source<'a> {
 impl Source<'_> {
     /// Reads the passphrase. `confirm` asks the terminal twice. An empty
     /// passphrase is an error unless the "none" flag was given.
-    pub fn read(&self, confirm: bool, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    pub fn read(&self, confirm: bool, prompt: &str) -> Result<SecretSlice<u8>, Error> {
         if self.none {
-            return Ok(Zeroizing::new(Vec::new()));
+            return Ok(SecretSlice::from(Vec::new()));
         }
         let passphrase = match (self.file, self.fd) {
             (Some(path), _) => read_file(path)?,
             (None, Some(fd)) => read_descriptor(fd, self.fd_flag)?,
             (None, None) => self.read_terminal(confirm, prompt)?,
         };
-        if passphrase.is_empty() {
+        if passphrase.expose_secret().is_empty() {
             return Err(Error::Empty(self.none_flag));
         }
         Ok(passphrase)
     }
 
-    fn read_terminal(&self, confirm: bool, prompt: &str) -> Result<Zeroizing<Vec<u8>>, Error> {
+    fn read_terminal(&self, confirm: bool, prompt: &str) -> Result<SecretSlice<u8>, Error> {
         let no_terminal = |_| Error::NoTerminal(self.file_flag, self.fd_flag);
         let first = Zeroizing::new(rpassword::prompt_password(prompt).map_err(no_terminal)?);
         if confirm {
@@ -69,11 +71,11 @@ impl Source<'_> {
                 return Err(Error::Mismatch);
             }
         }
-        Ok(Zeroizing::new(first.as_bytes().to_vec()))
+        Ok(secret(first.as_bytes()))
     }
 }
 
-fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn read_file(path: &Path) -> Result<SecretSlice<u8>, Error> {
     let file = File::open(path).map_err(|source| Error::File {
         path: path.to_path_buf(),
         source,
@@ -82,21 +84,24 @@ fn read_file(path: &Path) -> Result<Zeroizing<Vec<u8>>, Error> {
 }
 
 #[allow(unsafe_code)]
-fn read_descriptor(fd: i32, flag: &'static str) -> Result<Zeroizing<Vec<u8>>, Error> {
+fn read_descriptor(fd: i32, flag: &'static str) -> Result<SecretSlice<u8>, Error> {
     if fd < 0 {
         return Err(Error::BadDescriptor { flag, fd });
     }
     // SAFETY: the user hands this descriptor to the process for reading the
-    // passphrase, as with OpenSSH's and gpg's --passphrase-fd; nothing else
-    // in the process uses it, so taking ownership (and closing it) is sound.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    read_stream(File::from(owned))
+    // passphrase, as with OpenSSH's and gpg's --passphrase-fd. It is only
+    // borrowed: ManuallyDrop never closes it, so it may be 0, 1 or 2 while
+    // std's Stdin, Stdout and Stderr keep using it. A descriptor that is
+    // not open makes the read fail with EBADF.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    read_stream(&*file)
 }
 
 /// Reads the whole stream and strips one trailing newline (and a carriage
-/// return before it).
-fn read_stream(stream: impl Read) -> Result<Zeroizing<Vec<u8>>, Error> {
-    let mut passphrase = Zeroizing::new(Vec::new());
+/// return before it). The buffer is allocated once, at the cap, so that
+/// growing it leaves no unwiped copies behind.
+fn read_stream(stream: impl Read) -> Result<SecretSlice<u8>, Error> {
+    let mut passphrase = Zeroizing::new(Vec::with_capacity(MAX_PASSPHRASE_SIZE as usize + 1));
     stream
         .take(MAX_PASSPHRASE_SIZE + 1)
         .read_to_end(&mut passphrase)?;
@@ -109,5 +114,26 @@ fn read_stream(stream: impl Read) -> Result<Zeroizing<Vec<u8>>, Error> {
             passphrase.pop();
         }
     }
-    Ok(passphrase)
+    Ok(secret(&passphrase))
+}
+
+/// A copy of `bytes` in a box of its own; the caller wipes the original.
+/// `to_vec` allocates exactly, so boxing it does not copy again.
+fn secret(bytes: &[u8]) -> SecretSlice<u8> {
+    SecretSlice::from(bytes.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_wiped_on_drop<T: zeroize::ZeroizeOnDrop + ?Sized>(_: &T) {}
+
+    #[test]
+    fn a_passphrase_is_wiped_on_drop_and_left_out_of_debug() {
+        let passphrase = read_stream(&b"hunter2\n"[..]).unwrap();
+        assert_eq!(passphrase.expose_secret(), b"hunter2");
+        assert_wiped_on_drop(&passphrase);
+        assert!(!format!("{passphrase:?}").contains("104"), "{passphrase:?}");
+    }
 }

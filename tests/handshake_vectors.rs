@@ -5,6 +5,7 @@ mod common;
 
 use common::FixedRng;
 use noisesh::noise::{self, Handshake};
+use secrecy::ExposeSecret;
 
 fn field<'a>(v: &'a serde_json::Value, name: &str) -> &'a str {
     v[name].as_str().unwrap_or_else(|| panic!("missing {name}"))
@@ -84,11 +85,11 @@ fn transcripts_match_go() {
         for stream in v["stream_keys"].as_array().unwrap() {
             let id = stream["stream_id"].as_u64().unwrap();
             assert_eq!(
-                hex::encode(*noise::derive_stream_key(k1, id)),
+                hex::encode(noise::derive_stream_key(k1, id).expose_secret()),
                 field(stream, "initiator_to_responder_hex")
             );
             assert_eq!(
-                hex::encode(*noise::derive_stream_key(k2, id)),
+                hex::encode(noise::derive_stream_key(k2, id).expose_secret()),
                 field(stream, "responder_to_initiator_hex")
             );
         }
@@ -101,9 +102,15 @@ fn transcripts_match_go() {
 fn stream_key_fixed_input_from_the_spec() {
     let key = noise::derive_stream_key(&[1; 32], 1);
     assert_eq!(
-        hex::encode(*key),
+        hex::encode(key.expose_secret()),
         "56afb36214e6c119386e9ff08ec2afc615ed7ca2c7a63372d8674b9645ecff80"
     );
-    assert_ne!(noise::derive_stream_key(&[1; 32], 2), key);
-    assert_ne!(noise::derive_stream_key(&[2; 32], 1), key);
+    assert_ne!(
+        noise::derive_stream_key(&[1; 32], 2).expose_secret(),
+        key.expose_secret()
+    );
+    assert_ne!(
+        noise::derive_stream_key(&[2; 32], 1).expose_secret(),
+        key.expose_secret()
+    );
 }

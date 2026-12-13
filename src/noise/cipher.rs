@@ -61,3 +61,18 @@ impl Cipher {
         bytes
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assert_wiped_on_drop;
+
+    /// The AEAD crates' "zeroize" features are on: their key schedules
+    /// wipe themselves.
+    #[test]
+    fn aead_instances_are_wiped_on_drop() {
+        let key = [0; KEY_SIZE];
+        assert_wiped_on_drop(&ChaCha20Poly1305::new(&key.into()));
+        assert_wiped_on_drop(&Aes256Gcm::new(&key.into()));
+    }
+}
