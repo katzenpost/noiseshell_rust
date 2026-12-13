@@ -14,8 +14,10 @@ Go reference implementation,
 
 Only for reading and contributing. This is phase 1: protocol instances,
 key files, the XX and pqXX handshakes, per-stream keys, CBOR frames and
-the in-band multiplexer are implemented, and `noisesh-keygen` works. There
-is no client, server or transport yet, and no security review. It is not
+the in-band multiplexer are implemented, and `noisesh-keygen` works.
+The file mode library (server, client and transfers) is implemented
+and tested, but no binary uses it yet: there is no `noisesh` client,
+`noiseshd` server or transport yet, and no security review. It is not
 SSH and does not read OpenSSH files. If you need a remote shell today, use
 [OpenSSH](https://www.openssh.com/).
 
@@ -51,6 +53,9 @@ cargo test
 - `src/frame.rs`, `src/channel.rs`: frames, session request bodies, the
   channel type registry.
 - `src/mux/`: the send clock and the in-band multiplexer (`mux::inband`).
+- `src/filemode/`: file mode (spec section 6): its wire format, the
+  server state machine and `serve` loop, the pipelined client and its
+  transfers, and the per-OS beneath-constrained opens.
 - `src/config.rs`: XDG paths.
 - `src/bin/noisesh-keygen/`: the key and protocol file tool.
 - `testdata/`: test vectors from noiseshell_go, with their provenance.
@@ -86,6 +91,10 @@ it:
   re-encrypts the other's key files and protocol files;
 - `interop/session-interop.sh`: live Go-Rust handshakes (pqXX and XX, both
   roles) followed by an in-band mux exchange.
+- file mode (against noiseshell_go `main`): Go's wire vectors reproduce
+  byte for byte (`testdata/filemode_vectors.json`, `tests/filemode_wire.rs`),
+  and `interop/filemode-interop.sh` runs a Go server with a Rust client
+  and a Rust server with a Go client.
 
 Go cannot yet produce deterministic pqXX transcripts (hpqc Go's
 encapsulation is not seedable), so pqXX is checked by the live sessions.
@@ -100,6 +109,7 @@ NOISESH_ALL_SCHEMES=1 cargo test --test handshake   # every registered scheme, s
 interop/vectors.sh ../noiseshell_go           # testdata/ against a Go checkout
 interop/keyfile-interop.sh ../noiseshell_go   # needs Go
 interop/session-interop.sh ../noiseshell_go   # needs Go
+interop/filemode-interop.sh ../noiseshell_go  # needs Go, a checkout of main
 ```
 
 The interop scripts copy small Go programs into the checkout's `cmd/`, so
