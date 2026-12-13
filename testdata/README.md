@@ -18,8 +18,8 @@ files are unchanged from PR #2 (`b72e98b4bc79`).
 
 `interop/vectors.sh <noiseshell_go checkout>` regenerates them and
 compares them with these files. The end-to-end interop
-(`interop/session-interop.sh`, `interop/e2e-interop.sh`) still runs
-against the phase 2 commit, whose binaries read the configuration layout
+(`interop/session-interop.sh`, `interop/e2e-interop.sh`) runs against
+the phase 3 merge (below), whose binaries read the configuration layout
 this crate writes.
 
 The agent and file mode vectors come from noiseshell_go `main`, commit
@@ -57,3 +57,21 @@ commit has `forward/`, `noisesh file` and the connection master's file
 relay, and still the XDG client and server file layout this crate reads;
 noiseshell_go later moved its files under `~/.noisesh`, which the
 fixture does not set up.
+
+The role protocol vectors of the privilege-separated server come from
+noiseshell_go `main` too (`46ae9989`), whose privsep
+package has the sandbox status reports and the session-initiated relay
+opens that its phase 3 merge does not.
+
+| File | Source | Read by |
+|---|---|---|
+| `privsep_vectors.json` | written by `interop/go/privsepvectors/rust_vectors_test.go` (a test in Go's `privsep` package, so it uses the real message types and `ipc.Conn`) run in that checkout: each role message as framed on the socketpair, the session hand-off as `writeHandoff` writes it, the relay's frames, and which malformed bodies Go's role decoder accepts | `tests/privsep_vectors.rs` |
+
+`interop/privsep-interop.sh <noiseshell_go checkout>` regenerates
+`privsep_vectors.json` and compares it with this file.
+
+The live interop (`interop/session-interop.sh`, `interop/e2e-interop.sh`,
+`tests/interop.rs`) runs against noiseshell_go's phase 3 merge (PR #5,
+`phase3-privsep`), commit
+`1e6410781dfefe522f135dfcb3d6285f7b36eb9e0ef7e0ea0ebf6e0507e7daf4`, so
+that both servers run privilege-separated.

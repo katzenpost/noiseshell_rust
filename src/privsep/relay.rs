@@ -103,14 +103,22 @@ impl FrameWriter {
                 ),
             ));
         }
-        let mut header = [0u8; HEADER_SIZE];
-        header[..8].copy_from_slice(&id.to_be_bytes());
-        header[8] = flag;
-        header[9..].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        let header = frame_header(id, flag, payload.len());
         let mut w = lock(&self.w);
         w.write_all(&header)?;
         w.write_all(payload)
     }
+}
+
+/// The header of a frame: `u64be id || u8 flag || u32be length`. The
+/// length is at most [`MAX_FRAME_PAYLOAD`] where frames are written.
+#[must_use]
+pub fn frame_header(id: u64, flag: u8, len: usize) -> [u8; HEADER_SIZE] {
+    let mut header = [0u8; HEADER_SIZE];
+    header[..8].copy_from_slice(&id.to_be_bytes());
+    header[8] = flag;
+    header[9..].copy_from_slice(&u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes());
+    header
 }
 
 /// Reads one frame; an oversize length is a protocol error.
