@@ -7,6 +7,8 @@ use std::path::PathBuf;
 pub mod e2e;
 pub mod filemode;
 pub mod phase4;
+#[cfg(feature = "pigeonhole")]
+pub mod pigeonhole;
 pub mod scenarios;
 pub mod socks5;
 
