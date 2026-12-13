@@ -78,12 +78,27 @@ pub struct Tcp;
 pub(crate) fn connect_tcp(address: &str, timeout: Duration) -> io::Result<TcpStream> {
     let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{address}: no addresses"));
     for addr in address.to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, timeout) {
+        match TcpStream::connect_timeout(&addr, timeout).and_then(connected) {
             Ok(stream) => return Ok(stream),
             Err(e) => last = e,
         }
     }
     Err(last)
+}
+
+/// Checks that a connect std reported done reached a peer. Under load,
+/// FreeBSD can wake std's `poll` for a refused connect with the socket
+/// writable and no error pending, so `connect_timeout` returns a socket
+/// that never connected.
+fn connected(stream: TcpStream) -> io::Result<TcpStream> {
+    match stream.peer_addr() {
+        Ok(_) => Ok(stream),
+        Err(_) => Err(stream
+            .take_error()
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| io::Error::from(io::ErrorKind::ConnectionRefused))),
+    }
 }
 
 impl Transport for Tcp {
