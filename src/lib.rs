@@ -52,6 +52,7 @@ pub mod osc7577;
 pub mod predict;
 pub mod protocol;
 mod random;
+pub mod sandbox;
 pub mod schemes;
 pub mod session;
 pub mod sessionfsm;
