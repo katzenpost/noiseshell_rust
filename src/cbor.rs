@@ -14,6 +14,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) mod fields;
+
 use minicbor::Decoder;
 use minicbor::data::Type;
 
