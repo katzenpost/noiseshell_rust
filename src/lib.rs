@@ -17,6 +17,7 @@
 //!   per-stream keys.
 //! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
 //! - [`mux`]: channels over one Noise stream (the in-band multiplexer).
+//! - [`filemode`]: the file transfer protocol on a `file` channel.
 //!
 //! noisesh runs on Unix only (Linux, FreeBSD, macOS; other BSDs best
 //! effort): key files, sockets and `--passphrase-fd` use Unix interfaces.
@@ -31,6 +32,7 @@ pub mod agent;
 pub mod cbor;
 pub mod channel;
 pub mod config;
+pub mod filemode;
 pub mod frame;
 pub mod keyfile;
 pub mod mux;

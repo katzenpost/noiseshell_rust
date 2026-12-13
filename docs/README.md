@@ -5,9 +5,11 @@ The specification is noiseshell_go's
 this crate implements its sections 1 to 4 and 7, and, from the spec on
 noiseshell_go's
 [`main`](https://github.com/katzenpost/noiseshell_go/blob/main/docs/spec/README.md),
-section 12 (the agent) and the socket ownership rules of section 10.
-Where the two implementations differ, the differences are below. None
-changes a byte on the wire for inputs Go produces.
+section 12 (the agent), the socket ownership rules of section 10, and the
+file mode library of section 6 (`filemode`; the `noisesh` and `noiseshd`
+binaries that use it are not here yet). Where the two implementations
+differ, the differences are below. None changes a byte on the wire for
+inputs Go produces.
 
 ## Handshake
 
@@ -80,6 +82,45 @@ changes a byte on the wire for inputs Go produces.
   argument as given rather than Go's normalised duration.
 - Log lines have the keys of Go's `log/slog` text handler; the time is UTC
   with milliseconds rather than local time.
+## File mode
+
+- Owner and group names come from `/etc/passwd` and `/etc/group`, as Go's
+  `os/user` reads them without cgo; NSS sources (LDAP and the like) are not
+  consulted. An id with no entry is sent as its decimal form, as in Go.
+- A directory entry whose name is not UTF-8 fails `readdir` and `tree`
+  with `invalid_filename`, and a symlink target that is not UTF-8 fails
+  `readlinkat` with `invalid_parameter`. Go sends such names as invalid
+  CBOR text, which its own client (and this one) refuses as a protocol
+  violation, ending the channel. A local name that is not UTF-8 fails a
+  put.
+- `close` does not report the operating system's `close(2)` error; Go's
+  does.
+- The server owns the root directory it is given and closes it when it
+  ends; Go's `Serve` leaves it to the caller. Go's debug log lines are not
+  ported.
+- Waiting calls take a `Cancel` (cancel flag, deadline, parent) where Go
+  takes a context; a cancellable wait looks at it every 10 ms. Dropping a
+  `Pending` abandons its request as a cancelled Go wait does: replies that
+  still arrive are dropped.
+- A file transfer keeps 64 requests in flight from one thread, awaiting
+  the oldest first, where Go runs a goroutine per request; a tree transfer
+  works on 16 files in 16 threads. A file's requests are the same as Go's, in the
+  same order. `put_tree` lists the whole local tree before it
+  uploads (Go uploads while it walks), so a tree deeper than 64 levels
+  fails before anything is sent.
+- The local side of a download is confined to the target directory as
+  Go's `os.Root` confines it, using the server's beneath-constrained open:
+  on macOS a symlink inside the target is not followed (`os.Root` follows
+  one that stays inside). The up-to-date check uses `lstat`, so a symlink
+  at the target name is replaced rather than followed; directory modes
+  after `get_tree` are set through an `O_NOFOLLOW` open and `fchmod`
+  instead of `Lstat` then `Chmod`.
+- The hello's `attrs` is encoded as a byte string, as Go's `[]uint8` is
+  (the spec's CDDL says an array); both are accepted on decode, as Go's
+  decoder accepts both.
+- Error messages carry the C library's errno text with a lower case first
+  letter, which is Go's text for the common errors; the text of
+  `bad_message` replies differs.
 
 ## Internals
 
@@ -87,5 +128,8 @@ The internals follow Rust rather than the Go code's structure; only the
 wire and on-disk behaviour and the test vectors are shared. The in-band
 mux's protocol logic is a sans-I/O state machine (`mux::inband::state`):
 frame-sequence vectors for channels and sessions, as noiseshell_go adds
-them to its testdata, can be fed to it directly. All calls into libc are
-in `src/sys.rs`, each behind a safe wrapper with its justification.
+them to its testdata, can be fed to it directly. The file mode server is
+also a state machine (`filemode::Server`: a request in, its replies out
+through a sink), and `filemode::serve` is the loop around it. All calls
+into libc are in `src/sys.rs`, each behind a safe wrapper with its
+justification; file mode makes its system calls through `rustix`.

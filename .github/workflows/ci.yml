@@ -18,6 +18,9 @@ env:
   # agent interop runs against; the phase 1 commit has no agent server or
   # client yet.
   NOISESHELL_GO_AGENT_COMMIT: 46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2
+  # The noiseshell_go commit (main) that testdata/filemode_vectors.json comes
+  # from and the file mode interop runs against.
+  NOISESHELL_GO_FILEMODE_COMMIT: 46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2
 
 jobs:
   test:
@@ -98,3 +101,13 @@ jobs:
           git -C "$RUNNER_TEMP/noiseshell_go_agent" checkout "$NOISESHELL_GO_AGENT_COMMIT"
       - name: Agent wire vectors, Go and Rust agents and clients in all pairings
         run: interop/agent-interop.sh "$RUNNER_TEMP/noiseshell_go_agent"
+      - name: Check out noiseshell_go at the file mode commit
+        run: |
+          git clone https://github.com/katzenpost/noiseshell_go "$RUNNER_TEMP/noiseshell_go_filemode"
+          git -C "$RUNNER_TEMP/noiseshell_go_filemode" checkout "$NOISESHELL_GO_FILEMODE_COMMIT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/noiseshell_go_filemode/go.mod
+          cache: false
+      - name: File mode both ways, and its vectors
+        run: interop/filemode-interop.sh "$RUNNER_TEMP/noiseshell_go_filemode"

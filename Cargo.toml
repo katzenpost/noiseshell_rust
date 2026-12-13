@@ -23,6 +23,7 @@ libc = "0.2.191"
 minicbor = { version = "2.3.1", features = ["alloc"] }
 pem = "4.0.0"
 rpassword = "7.5.5"
+rustix = { version = "1.1.6", features = ["fs", "std"] }
 secrecy = "0.10.3"
 serde = { version = "1.0.230", features = ["derive"] }
 sha2 = { version = "0.11.3", features = ["zeroize"] }
