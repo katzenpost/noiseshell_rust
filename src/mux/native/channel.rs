@@ -16,7 +16,10 @@ use super::record::{ReadError, RecordReader, RecordWriter};
 use super::{MuxCore, READ_BUFFER_LIMIT, Stopper, WINDOW, deadline};
 use crate::chanfsm::{self, EffectKind, Event, EventKind, Phase};
 use crate::frame::{Frame, Kind, MAX_PAYLOAD, Params};
-use crate::mux::{Error, REQUEST_QUEUE};
+use crate::mux::{EchoMarks, Error, REQUEST_QUEUE};
+
+/// Where the writer reports a send's result.
+type Done = SyncSender<Result<(), Error>>;
 
 /// A stream effect for the writer thread.
 enum OutItem {
@@ -42,6 +45,12 @@ struct Inner {
     fsm: chanfsm::State,
     data: VecDeque<u8>,
     stderr: VecDeque<u8>,
+    /// Where the peer's echo_ack markers sit in `data`.
+    marks: EchoMarks,
+    /// Data bytes queued in the outbox so far: the next echo_ack's
+    /// position. The outbox is the channel's one ordered queue, so an
+    /// echo_ack queued after data leaves after it.
+    queued: u64,
     /// The peer's requests waiting for the application: id, kind, params.
     requests: VecDeque<(u32, String, Params)>,
     /// Replies to our requests, by id.
@@ -64,6 +73,9 @@ impl Inner {
                 let _ = done.send(Err(Error::Closed));
             }
             return;
+        }
+        if let OutItem::Send(Frame::Data { bytes, .. }, _) = &item {
+            self.queued += bytes.len() as u64;
         }
         self.outbox.push_back(item);
     }
@@ -97,6 +109,8 @@ impl ChannelCore {
                 fsm: chanfsm::State::default(),
                 data: VecDeque::new(),
                 stderr: VecDeque::new(),
+                marks: EchoMarks::default(),
+                queued: 0,
                 requests: VecDeque::new(),
                 replies: HashMap::new(),
                 opened: None,
@@ -230,7 +244,10 @@ impl ChannelCore {
     /// Hands a received frame to the application; a violation is returned.
     fn deliver_locked(&self, inner: &mut Inner, frame: Option<Frame>) -> Option<Error> {
         match frame? {
-            Frame::Data { bytes, .. } => inner.data.extend(bytes),
+            Frame::Data { bytes, .. } => {
+                inner.marks.data(bytes.len());
+                inner.data.extend(bytes);
+            }
             Frame::Stderr { bytes, .. } => inner.stderr.extend(bytes),
             Frame::Request {
                 id, kind, params, ..
@@ -330,9 +347,9 @@ impl ChannelCore {
 
     fn writer_loop(self: Arc<Self>, mut writer: RecordWriter) {
         loop {
-            let item = {
+            let (item, mut run) = {
                 let mut inner = self.lock();
-                loop {
+                let item = loop {
                     if let Some(item) = inner.outbox.pop_front() {
                         break item;
                     }
@@ -340,13 +357,23 @@ impl ChannelCore {
                         .changed
                         .wait(inner)
                         .unwrap_or_else(PoisonError::into_inner);
-                }
+                };
+                let run = take_stream_run(&item, &mut inner.outbox);
+                (item, run)
             };
             match item {
                 OutItem::Send(frame, done) => {
-                    let result = writer.send(std::slice::from_ref(&frame));
-                    if let Some(done) = done {
-                        let _ = done.send(result);
+                    // A run of data, stderr and echo_ack frames queued
+                    // behind it leaves in the same record.
+                    let mut frames = vec![frame];
+                    let mut waiters = vec![done];
+                    for (f, d) in run.drain(..) {
+                        frames.push(f);
+                        waiters.push(d);
+                    }
+                    let result = writer.send(&frames);
+                    for done in waiters.into_iter().flatten() {
+                        let _ = done.send(result.clone());
                     }
                 }
                 OutItem::CloseWrite => writer.close_write(),
@@ -442,6 +469,35 @@ impl ChannelCore {
                 }
             };
             for frame in frames {
+                if let Frame::EchoAck {
+                    input_seq,
+                    output_offset,
+                    ..
+                } = frame
+                {
+                    // Placed in the data stream for a marked read (phase
+                    // 5b); it has no part in the channel's lifecycle.
+                    let arrived = {
+                        let mut inner = self.lock();
+                        let arrived = if inner.fsm.readable() {
+                            inner.marks.arrived(output_offset, input_seq)
+                        } else {
+                            Ok(())
+                        };
+                        self.changed.notify_all();
+                        arrived
+                    };
+                    if let Err(e) = arrived {
+                        self.fail_mux(match e {
+                            Error::Protocol(m) => {
+                                Error::Protocol(format!("{m} (channel {})", self.id))
+                            }
+                            other => other,
+                        });
+                        return;
+                    }
+                    continue;
+                }
                 let Some(e) = event(&frame) else {
                     self.fail_mux(Error::Protocol(format!(
                         "unexpected frame {:?} on channel {}",
@@ -501,6 +557,10 @@ impl ChannelCore {
                 for (slot, byte) in buf.iter_mut().zip(buffer.drain(..n)) {
                     *slot = byte;
                 }
+                if !stderr {
+                    // Markers passed by a plain read are not reported.
+                    inner.marks.consumed(n);
+                }
                 drop(inner);
                 self.changed.notify_all();
                 return Ok(n);
@@ -516,6 +576,52 @@ impl ChannelCore {
                 .wait(inner)
                 .unwrap_or_else(PoisonError::into_inner);
         }
+    }
+
+    /// A data read that stops at the next `echo_ack` marker not yet
+    /// reported and returns the newest marker passed.
+    fn receive_echo(&self, buf: &mut [u8]) -> Result<(usize, u64), Error> {
+        let mut inner = self.lock();
+        loop {
+            if !inner.data.is_empty() || inner.marks.ready() {
+                let n = inner.marks.limit(inner.data.len().min(buf.len()));
+                for (slot, byte) in buf.iter_mut().zip(inner.data.drain(..n)) {
+                    *slot = byte;
+                }
+                let ack = inner.marks.consumed(n);
+                drop(inner);
+                self.changed.notify_all();
+                return Ok((n, ack));
+            }
+            if let Some(e) = &inner.mux_error {
+                return Err(e.clone());
+            }
+            if !inner.fsm.readable() {
+                return Ok((0, 0));
+            }
+            inner = self
+                .changed
+                .wait(inner)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Queues an `echo_ack` behind the data written so far.
+    fn echo_ack(&self, seq: u64) -> Result<(), Error> {
+        let mut inner = self.lock();
+        if let Some(e) = &inner.mux_error {
+            return Err(e.clone());
+        }
+        inner.fsm.writable()?;
+        let ack = Frame::EchoAck {
+            ch: self.id,
+            input_seq: seq,
+            output_offset: inner.queued,
+        };
+        inner.push(OutItem::Send(ack, None));
+        drop(inner);
+        self.changed.notify_all();
+        Ok(())
     }
 
     fn write(&self, stderr: bool, bytes: &[u8]) -> Result<usize, Error> {
@@ -549,6 +655,48 @@ impl ChannelCore {
     }
 }
 
+/// The plaintext budget of one record of batched stream frames, with room
+/// for the batch head and a rekey frame.
+const RUN_BUDGET: usize = crate::noise::DEFAULT_RECORD_PLAINTEXT - 64;
+
+/// A stream frame's encoded size, at most.
+fn run_cost(frame: &Frame) -> Option<usize> {
+    match frame {
+        Frame::Data { bytes, .. } | Frame::Stderr { bytes, .. } => {
+            Some(bytes.len() + crate::frame::MAX_FRAME_SIZE - MAX_PAYLOAD)
+        }
+        Frame::EchoAck { .. } => Some(32),
+        _ => None,
+    }
+}
+
+/// After `first`, takes the data, stderr and echo_ack frames queued right
+/// behind it that fit one record with it, so a burst of small frames (an
+/// acknowledgement after every keystroke) costs one record rather than
+/// one each. Lifecycle frames and the stream's first record stay alone.
+fn take_stream_run(
+    first: &OutItem,
+    outbox: &mut VecDeque<OutItem>,
+) -> Vec<(Frame, Option<Done>)> {
+    let mut run = Vec::new();
+    let Some(mut size) = (match first {
+        OutItem::Send(f, _) => run_cost(f),
+        _ => None,
+    }) else {
+        return run;
+    };
+    while let Some(OutItem::Send(f, _)) = outbox.front() {
+        match run_cost(f) {
+            Some(cost) if size + cost <= RUN_BUDGET => size += cost,
+            _ => break,
+        }
+        if let Some(OutItem::Send(f, d)) = outbox.pop_front() {
+            run.push((f, d));
+        }
+    }
+    run
+}
+
 /// Normalizes a received frame: `None` is a frame that does not belong on
 /// a channel stream, `Some(None)` one to ignore.
 fn event(frame: &Frame) -> Option<Option<Event>> {
@@ -568,7 +716,8 @@ fn event(frame: &Frame) -> Option<Option<Event>> {
         Frame::Close { .. } => Event::new(EventKind::CloseReceived),
         Frame::Request { id, .. } => Event::new(EventKind::RequestReceived).with_req(*id),
         Frame::Reply { id, .. } => Event::new(EventKind::ReplyReceived).with_req(*id),
-        Frame::EchoAck { .. } => return Some(None), // phase 5
+        // The reader places echo_ack before it asks for an event.
+        Frame::EchoAck { .. } => return Some(None),
         // rekey is only valid as a record's last frame, where the reader
         // consumed it; open only as a stream's first record.
         _ => return None,
@@ -671,9 +820,33 @@ impl Channel {
         let mut inner = self.core.lock();
         if !inner.fsm.readable() {
             inner.data.clear();
+            inner.marks.reset();
             inner.stderr.clear();
         }
         result
+    }
+
+    /// [`Channel::receive`] that also reports the peer's `echo_ack`
+    /// markers at their place in the stream: it returns no data past a
+    /// marker not yet reported, and the second value is the newest marker
+    /// this call passed (0 for none). It may return no data with a marker.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::receive`].
+    pub fn receive_echo(&self, buf: &mut [u8]) -> Result<(usize, u64), Error> {
+        self.core.receive_echo(buf)
+    }
+
+    /// Sends an `echo_ack` marker after the data written so far (phase
+    /// 5b, spec 5.1): the output before it shows the effect of the peer's
+    /// input up to byte `seq`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::send`].
+    pub fn echo_ack(&self, seq: u64) -> Result<(), Error> {
+        self.core.echo_ack(seq)
     }
 
     /// Sends `close` and half-closes the stream; the stream is released

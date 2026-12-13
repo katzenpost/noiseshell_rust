@@ -229,6 +229,56 @@
         {"in": {"kind": "close", "ch": 1}},
         {"out": {"kind": "close", "ch": 9}}
       ]
+    },
+    {
+      "name": "echo_ack follows the data queued before it; stderr does not count",
+      "steps": [
+        {"in": {"kind": "open", "ch": 9, "type": "session", "window": 2097152}},
+        {"expect": "incoming", "type": "session"},
+        {"act": "accept"},
+        {"out": {"kind": "open_ok", "ch": 9, "peer_ch": 1, "window": 2097152}},
+        {"act": "write", "data": "6162"},
+        {"act": "write_stderr", "data": "65"},
+        {"act": "echo_ack", "input_seq": 5},
+        {"out": {"kind": "data", "ch": 9, "data": "6162"}},
+        {"out": {"kind": "stderr", "ch": 9, "data": "65"}},
+        {"out": {"kind": "echo_ack", "ch": 9, "input_seq": 5, "output_offset": 2}},
+        {"act": "write", "data": "63"},
+        {"act": "echo_ack", "input_seq": 7},
+        {"out": {"kind": "data", "ch": 9, "data": "63"}},
+        {"out": {"kind": "echo_ack", "ch": 9, "input_seq": 7, "output_offset": 3}}
+      ]
+    },
+    {
+      "name": "echo_ack is read at its place in the data; stale ones are dropped",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"in": {"kind": "data", "ch": 1, "data": "6162"}},
+        {"in": {"kind": "echo_ack", "ch": 1, "input_seq": 5, "output_offset": 2}},
+        {"in": {"kind": "data", "ch": 1, "data": "63"}},
+        {"in": {"kind": "echo_ack", "ch": 1, "input_seq": 5, "output_offset": 3}},
+        {"in": {"kind": "echo_ack", "ch": 1, "input_seq": 4, "output_offset": 3}},
+        {"in": {"kind": "echo_ack", "ch": 1, "input_seq": 6, "output_offset": 3}},
+        {"in": {"kind": "data", "ch": 1, "data": "64"}},
+        {"expect": "read_echo", "data": "6162", "input_seq": 5},
+        {"expect": "read_echo", "data": "63", "input_seq": 6},
+        {"expect": "read", "data": "64"}
+      ]
+    },
+    {
+      "name": "echo_ack at another output offset than the data before it is a violation",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"in": {"kind": "data", "ch": 1, "data": "61"}},
+        {"in": {"kind": "echo_ack", "ch": 1, "input_seq": 1, "output_offset": 2}},
+        {"expect": "violation"}
+      ]
     }
   ]
 }

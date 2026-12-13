@@ -237,6 +237,36 @@ impl Channel {
         }
     }
 
+    /// Reads channel data and the peer's `echo_ack` markers at their place
+    /// in the stream (phase 5b): no data past a marker not yet reported is
+    /// returned, and the second value is the newest marker this call
+    /// passed (0 for none). It may return no data with a marker; `(0, 0)`
+    /// is end of stream.
+    ///
+    /// # Errors
+    ///
+    /// The connection's error once it has ended and nothing is buffered.
+    pub fn receive_echo(&self, buf: &mut [u8]) -> Result<(usize, u64), Error> {
+        match self {
+            Channel::Inband(c) => c.receive_echo(buf),
+            Channel::Native(c) => c.receive_echo(buf),
+        }
+    }
+
+    /// Sends an `echo_ack` marker after the data written so far (phase
+    /// 5b, spec 5.1): the output before it shows the effect of the peer's
+    /// input up to byte `seq`. It waits for the send clock like data.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::send`].
+    pub fn echo_ack(&self, seq: u64) -> Result<(), Error> {
+        match self {
+            Channel::Inband(c) => c.echo_ack(seq),
+            Channel::Native(c) => c.echo_ack(seq),
+        }
+    }
+
     /// Sends `eof`: this side writes no more.
     ///
     /// # Errors

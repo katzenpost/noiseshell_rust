@@ -11,9 +11,13 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The noiseshell_go commit testdata/ comes from and the interop job runs
-  # against (testdata/README.md).
+  # The noiseshell_go commit (its phase 2 merge) the key file, session and
+  # end-to-end interop runs against (testdata/README.md).
   NOISESHELL_GO_COMMIT: 1bf206e1542674de19047f23dcecb0cecfdfa21368df40e61e8170de44e64f9b
+  # The noiseshell_go commit (main, with phase 5) the wire vectors in
+  # testdata/ come from and the predictive echo and roaming interop runs
+  # against.
+  NOISESHELL_GO_PREDICT_COMMIT: 46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2
   # The noiseshell_go commit testdata/agent_vectors.json comes from and the
   # agent interop runs against; the phase 2 commit has no agent server or
   # client yet.
@@ -117,8 +121,6 @@ jobs:
           go-version-file: ${{ runner.temp }}/noiseshell_go/go.mod
           cache: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Test vectors match the Go implementation
-        run: interop/vectors.sh "$RUNNER_TEMP/noiseshell_go"
       - name: Key and protocol files move both ways
         run: interop/keyfile-interop.sh "$RUNNER_TEMP/noiseshell_go"
       - name: Install rsync and git for the end-to-end scenarios
@@ -155,3 +157,13 @@ jobs:
           cache: false
       - name: Port forwarding and file mode across the implementations
         run: interop/forward-interop.sh "$RUNNER_TEMP/noiseshell_go_forward"
+      - name: Check out noiseshell_go at the predict commit
+        run: |
+          git clone https://github.com/katzenpost/noiseshell_go "$RUNNER_TEMP/noiseshell_go_predict"
+          git -C "$RUNNER_TEMP/noiseshell_go_predict" checkout "$NOISESHELL_GO_PREDICT_COMMIT"
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: ${{ runner.temp }}/noiseshell_go_predict/go.mod
+          cache: false
+      - name: Test vectors match the Go implementation
+        run: interop/vectors.sh "$RUNNER_TEMP/noiseshell_go_predict"

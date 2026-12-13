@@ -8,7 +8,8 @@ use std::time::Instant;
 use super::Policy;
 use crate::frame::{Frame, Params};
 use crate::mux::{
-    CREDIT_THRESHOLD_DIVISOR, Conn, Error, INCOMING_QUEUE, OPEN_ERR_RESOURCE, REQUEST_QUEUE,
+    CREDIT_THRESHOLD_DIVISOR, Conn, EchoMarks, Error, INCOMING_QUEUE, OPEN_ERR_RESOURCE,
+    REQUEST_QUEUE,
 };
 
 /// Everything shared between the threads, behind one lock.
@@ -61,6 +62,8 @@ pub(super) struct ChannelState {
 
     pub(super) data: VecDeque<u8>,
     pub(super) stderr: VecDeque<u8>,
+    /// Where the peer's echo_ack markers sit in `data`.
+    pub(super) marks: EchoMarks,
     /// Bytes the peer may still send.
     recv_window: u32,
     /// Bytes read but not yet credited back.
@@ -68,6 +71,8 @@ pub(super) struct ChannelState {
     pub(super) peer_eof: bool,
     pub(super) local_eor: bool,
 
+    /// Data bytes queued to send: the next echo_ack's position.
+    pub(super) queued: u64,
     pub(super) send_window: u32,
     /// The window the peer announced, which credit may not exceed.
     peer_window: u32,
@@ -387,9 +392,26 @@ impl State {
             },
             Frame::Ping => self.enqueue(&Frame::Pong)?,
             Frame::Pong => self.pongs += 1,
-            // The receiving thread rekeys after the record; echo_ack is
-            // phase 5.
-            Frame::Rekey | Frame::EchoAck { .. } => {}
+            Frame::EchoAck {
+                ch,
+                input_seq,
+                output_offset,
+            } => {
+                // Placed in the data stream for a marked read (phase 5b);
+                // it has no part in the channel's lifecycle.
+                let channel = self.peer_channel(ch)?;
+                if channel.readable() {
+                    channel
+                        .marks
+                        .arrived(output_offset, input_seq)
+                        .map_err(|e| match e {
+                            Error::Protocol(m) => Error::Protocol(format!("{m} (channel {ch})")),
+                            other => other,
+                        })?;
+                }
+            }
+            // The receiving thread rekeys after the record.
+            Frame::Rekey => {}
         }
         Ok(())
     }
@@ -487,10 +509,12 @@ impl ChannelState {
             has_handle: false,
             data: VecDeque::new(),
             stderr: VecDeque::new(),
+            marks: EchoMarks::default(),
             recv_window: window,
             consumed: 0,
             peer_eof: false,
             local_eor: false,
+            queued: 0,
             send_window: 0,
             peer_window: 0,
             local_eof: false,
@@ -510,6 +534,11 @@ impl ChannelState {
         self.peer_id = peer_id;
         self.send_window = peer_window;
         self.peer_window = peer_window;
+    }
+
+    /// Whether more data may still arrive for the reader.
+    pub(super) fn readable(&self) -> bool {
+        !(self.peer_eof || self.peer_closed || self.local_eor || self.local_closed || self.failed)
     }
 
     /// Ends the channel locally: every waiter sees it closed.
@@ -547,6 +576,9 @@ impl ChannelState {
             return Ok(self.consume(len, window));
         }
         self.buffer(stream).extend(bytes);
+        if let Stream::Data = stream {
+            self.marks.data(bytes.len());
+        }
         Ok(None)
     }
 
