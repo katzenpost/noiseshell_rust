@@ -333,8 +333,8 @@ impl Conn {
     #[must_use]
     pub fn migrator(&self) -> Option<quic::Migrator> {
         match self {
-            Conn::Stream(_) => None,
             Conn::Quic(q) => q.migrator(),
+            _ => None,
         }
     }
 
