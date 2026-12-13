@@ -2,10 +2,17 @@
 //!
 //! [`inband`] is the multiplexer for bare byte streams (tcp, socks): every
 //! channel's frames travel in Noise records on one stream, with credit
-//! windows and half-close frames. The native multiplexer for transports with
-//! their own streams (QUIC) is phase 2.
+//! windows and half-close frames. [`native`] is the multiplexer for
+//! transports with their own streams (QUIC): one transport stream per
+//! channel, each with its own cipher states. [`Mux`], [`Channel`],
+//! [`Incoming`] and [`Request`] are either, so the channel layer does not
+//! know which it is on.
 
+mod any;
 pub mod inband;
+pub mod native;
+
+pub use any::{Channel, Incoming, Mux, Request, Stderr};
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -30,6 +37,10 @@ pub const COLLECTION_DELAY: Duration = Duration::from_millis(8);
 pub const INCOMING_QUEUE: usize = 64;
 /// Unanswered requests per channel; beyond it the mux answers `false`.
 pub const REQUEST_QUEUE: usize = 16;
+/// The plaintext a send cipher state encrypts before the mux rekeys it.
+pub const REKEY_AFTER_BYTES: usize = 1 << 30;
+/// A stream that has sent anything rekeys at least this often.
+pub const REKEY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// `open_err` code: the channel type is unknown.
 pub const OPEN_ERR_UNKNOWN_TYPE: u32 = 1;
 /// `open_err` code: the open was refused.

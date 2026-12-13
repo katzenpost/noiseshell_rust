@@ -37,12 +37,14 @@ pub mod filemode;
 pub mod frame;
 pub mod keyfile;
 pub mod mux;
+pub mod netaddr;
 pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
 pub mod sessionfsm;
 pub mod sys;
+pub mod transport;
 pub mod unixsock;
 
 /// Compiles only if `T` wipes itself on drop: the tests pass each field

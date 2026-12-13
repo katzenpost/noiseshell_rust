@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::cbor::{self, IntMap, Value};
 use crate::frame::{self, Params};
-use crate::mux::inband::Incoming;
+use crate::mux::Incoming;
 use crate::mux::{self, OPEN_ERR_REFUSED, OPEN_ERR_UNKNOWN_TYPE};
 
 /// An interactive or command session.
@@ -408,7 +408,8 @@ impl Registry {
     ///
     /// Returns [`Error::UnknownType`] for an unknown type and the opener's
     /// error otherwise.
-    pub fn serve(&self, incoming: Incoming) -> Result<(), Error> {
+    pub fn serve(&self, incoming: impl Into<Incoming>) -> Result<(), Error> {
+        let incoming = incoming.into();
         let channel_type = incoming.channel_type().to_string();
         if let Some(opener) = self.openers.get(&channel_type) {
             return opener(incoming);
