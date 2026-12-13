@@ -190,6 +190,19 @@ fn timespec(t: Time) -> rustix::fs::Timespec {
 }
 
 /// Sets a descriptor's access and modification times with nanosecond
+/// precision on every platform: the client's local side, where Go uses
+/// `os.Chtimes` (`utimensat`), not the server's `futimes` fallback.
+pub(super) fn set_times_exact(fd: BorrowedFd<'_>, atime: Time, mtime: Time) -> Result<(), Errno> {
+    rustix::fs::futimens(
+        fd,
+        &rustix::fs::Timestamps {
+            last_access: timespec(atime),
+            last_modification: timespec(mtime),
+        },
+    )
+}
+
+/// Sets a descriptor's access and modification times with nanosecond
 /// precision.
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
 pub(super) fn futimens(fd: BorrowedFd<'_>, atime: Time, mtime: Time) -> Result<(), Errno> {

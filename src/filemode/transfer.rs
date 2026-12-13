@@ -453,7 +453,7 @@ impl Client {
             if let Some(mode) = a.mode {
                 let _ = rustix::fs::fchmod(&f, sys::mode(mode & PERMISSION_BITS));
             }
-            sys::futimens(f.as_fd(), mtime, mtime)?;
+            sys::set_times_exact(f.as_fd(), mtime, mtime)?;
             root.rename(&part, local)?;
             Ok(())
         })();
@@ -461,7 +461,7 @@ impl Client {
             // The part is cut to the contiguous prefix that arrived and
             // keeps the remote mtime, so that a later run may resume it.
             let _ = f.set_len(prefix);
-            let _ = sys::futimens(f.as_fd(), mtime, mtime);
+            let _ = sys::set_times_exact(f.as_fd(), mtime, mtime);
             return Err(e);
         }
         rep.finish();
