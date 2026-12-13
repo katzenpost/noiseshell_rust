@@ -73,7 +73,7 @@ fn run(cli: Cli) -> Result<(), Error> {
             KeyCommand::New(args) => key::new(&args, &mut out),
             KeyCommand::Pub { keyfile } => key::public(&keyfile, &mut out),
             KeyCommand::Passwd(args) => key::passwd(&args, &mut out),
-            KeyCommand::Fingerprint { file } => key::fingerprint(&file, &mut out),
+            KeyCommand::Fingerprint { file, visual } => key::fingerprint(&file, visual, &mut out),
         },
         Some(Command::Protocol { command }) => match command {
             ProtocolCommand::Show { file } => protocol::show(&file, &mut out),

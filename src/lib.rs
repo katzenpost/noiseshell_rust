@@ -38,6 +38,7 @@ pub mod channel;
 pub mod config;
 pub mod conn;
 pub mod filemode;
+pub mod fingerprint;
 pub mod forward;
 pub mod frame;
 pub mod hostline;
