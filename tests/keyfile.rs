@@ -3,6 +3,8 @@
 
 mod common;
 
+use secrecy::ExposeSecret;
+
 use noisesh::keyfile::{
     self, Error, FINGERPRINT_PREFIX, File, KdfParams, Key, KeyKind, MAX_ARGON2_MEMORY_KIB,
     MAX_ARGON2_THREADS, MAX_ARGON2_TIME, NONCE_SIZE, PRIVATE_FILE_MODE, PUBLIC_SUFFIX, SALT_SIZE,
@@ -55,7 +57,7 @@ fn go_vectors_encrypt_and_decrypt() {
             .unwrap()
             .decrypt(passphrase)
             .unwrap();
-        assert_eq!(*decrypted.private, private, "{scheme}");
+        assert_eq!(decrypted.private.expose_secret(), &private[..], "{scheme}");
         assert_eq!(decrypted.public, key.public, "{scheme}");
         assert_eq!(decrypted.comment, key.comment, "{scheme}");
     }
@@ -76,7 +78,10 @@ fn round_trip_and_tampering() {
             (back.kind, &back.scheme, &back.comment),
             (kind, &key.scheme, &key.comment)
         );
-        assert_eq!((&back.public, &back.private), (&key.public, &key.private));
+        assert_eq!(
+            (&back.public, back.private.expose_secret()),
+            (&key.public, key.private.expose_secret())
+        );
 
         assert!(matches!(file.decrypt(b"wrong"), Err(Error::Passphrase)));
         let mut tampered = file.clone();
@@ -253,4 +258,17 @@ fn largest_kem_key_file_loads() {
     let public_path = keyfile::save_public(&path, &file.header).unwrap();
     keyfile::load(&path).unwrap().decrypt(b"x").unwrap();
     keyfile::parse_public_pem(&std::fs::read(public_path).unwrap(), KeyKind::Kem).unwrap();
+}
+
+/// The private part is a `SecretSlice`: wiped on drop and redacted in
+/// `Debug`.
+#[test]
+fn a_key_wipes_its_private_part_and_leaves_it_out_of_debug() {
+    fn assert_wiped_on_drop<T: zeroize::ZeroizeOnDrop + ?Sized>(_: &T) {}
+    let key = generate(KeyKind::Nike, "x25519");
+    assert_wiped_on_drop(&key.private);
+    let debug = format!("{key:?}");
+    assert!(debug.contains("[REDACTED]"), "{debug}");
+    let private = format!("{:?}", key.private.expose_secret());
+    assert!(!debug.contains(&private[1..private.len() - 1]), "{debug}");
 }

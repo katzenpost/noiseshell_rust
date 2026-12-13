@@ -105,6 +105,31 @@ fn pinned_peer_static() {
     assert!(matches!(run_pair(i, r).0, Err(Error::PeerStatic)));
 }
 
+/// The initiator learns the responder's static key in message 2; a wrong
+/// one fails there, before message 3 reveals the initiator's own.
+#[test]
+fn a_pin_mismatch_fails_before_message_3() {
+    for name in [XX, PQ] {
+        let protocol = common::protocol(name);
+        let other = common::static_key(&protocol).public_key().to_vec();
+        let mut i =
+            Handshake::initiator(&protocol, common::static_key(&protocol), Some(&other), &[])
+                .unwrap();
+        let mut r = Handshake::responder(&protocol, common::static_key(&protocol), &[]).unwrap();
+        let m1 = i.write_message(&[]).unwrap();
+        r.read_message(&m1).unwrap();
+        let m2 = r.write_message(&[]).unwrap();
+        assert!(
+            matches!(i.read_message(&m2), Err(Error::PeerStatic)),
+            "{name}"
+        );
+        assert!(
+            matches!(i.write_message(b"secret"), Err(Error::HandshakeState)),
+            "{name}"
+        );
+    }
+}
+
 /// A name, the two sides' protocols and the two sides' bindings.
 type MismatchCase = (
     &'static str,

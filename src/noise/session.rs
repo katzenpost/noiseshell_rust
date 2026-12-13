@@ -1,9 +1,9 @@
 //! The result of a handshake and the per-stream keys derived from it
 //! (spec section 3).
 
-use zeroize::Zeroizing;
+use secrecy::{ExposeSecret, SecretBox};
 
-use super::cipher_state::CipherState;
+use super::cipher_state::{self, CipherState};
 use super::{CONTROL_STREAM_ID, KEY_SIZE, STREAM_LABEL};
 use crate::protocol::Protocol;
 
@@ -31,8 +31,8 @@ pub struct Session {
     pub send: CipherState,
     /// Decrypts what the peer sends on stream 0.
     pub recv: CipherState,
-    initiator_to_responder: Zeroizing<[u8; KEY_SIZE]>,
-    responder_to_initiator: Zeroizing<[u8; KEY_SIZE]>,
+    initiator_to_responder: SecretBox<[u8; KEY_SIZE]>,
+    responder_to_initiator: SecretBox<[u8; KEY_SIZE]>,
 }
 
 impl Session {
@@ -41,22 +41,22 @@ impl Session {
         initiator: bool,
         handshake_hash: Vec<u8>,
         peer_static: Vec<u8>,
-        split: (Zeroizing<[u8; KEY_SIZE]>, Zeroizing<[u8; KEY_SIZE]>),
+        split: (SecretBox<[u8; KEY_SIZE]>, SecretBox<[u8; KEY_SIZE]>),
     ) -> Session {
         let (k1, k2) = split;
         let send = stream_cipher_for(
             &protocol,
             initiator,
-            &k1,
-            &k2,
+            k1.expose_secret(),
+            k2.expose_secret(),
             CONTROL_STREAM_ID,
             Direction::Send,
         );
         let recv = stream_cipher_for(
             &protocol,
             initiator,
-            &k1,
-            &k2,
+            k1.expose_secret(),
+            k2.expose_secret(),
             CONTROL_STREAM_ID,
             Direction::Recv,
         );
@@ -83,7 +83,10 @@ impl Session {
     /// initiator).
     #[must_use]
     pub fn split_keys(&self) -> (&[u8; KEY_SIZE], &[u8; KEY_SIZE]) {
-        (&self.initiator_to_responder, &self.responder_to_initiator)
+        (
+            self.initiator_to_responder.expose_secret(),
+            self.responder_to_initiator.expose_secret(),
+        )
     }
 
     /// A fresh cipher state for one direction of one stream. Stream
@@ -94,8 +97,8 @@ impl Session {
         stream_cipher_for(
             &self.protocol,
             self.initiator,
-            &self.initiator_to_responder,
-            &self.responder_to_initiator,
+            self.initiator_to_responder.expose_secret(),
+            self.responder_to_initiator.expose_secret(),
             stream_id,
             direction,
         )
@@ -115,14 +118,14 @@ fn stream_cipher_for(
     if stream_id == CONTROL_STREAM_ID {
         return CipherState::new(protocol.cipher, split_key);
     }
-    CipherState::new(protocol.cipher, &derive_stream_key(split_key, stream_id))
+    CipherState::keyed(protocol.cipher, derive_stream_key(split_key, stream_id))
 }
 
 /// The key of a stream other than stream 0:
 /// BLAKE2b-256(key = split key, msg = [`STREAM_LABEL`] || u64be(stream id)),
 /// BLAKE2b in keyed mode with a 32-byte output (RFC 7693).
 #[must_use]
-pub fn derive_stream_key(split_key: &[u8; KEY_SIZE], stream_id: u64) -> Zeroizing<[u8; KEY_SIZE]> {
+pub fn derive_stream_key(split_key: &[u8; KEY_SIZE], stream_id: u64) -> SecretBox<[u8; KEY_SIZE]> {
     let hash = blake2b_simd::Params::new()
         .hash_length(KEY_SIZE)
         .key(split_key)
@@ -130,9 +133,7 @@ pub fn derive_stream_key(split_key: &[u8; KEY_SIZE], stream_id: u64) -> Zeroizin
         .update(STREAM_LABEL.as_bytes())
         .update(&stream_id.to_be_bytes())
         .finalize();
-    let mut key = Zeroizing::new([0; KEY_SIZE]);
-    key.copy_from_slice(hash.as_bytes());
-    key
+    cipher_state::secret_key(hash.as_bytes())
 }
 
 impl std::fmt::Debug for Session {
@@ -141,5 +142,33 @@ impl std::fmt::Debug for Session {
             .field("protocol", &self.protocol)
             .field("initiator", &self.initiator)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assert_wiped_on_drop;
+
+    #[test]
+    fn split_and_stream_keys_are_wiped_on_drop() {
+        let session = Session::new(
+            crate::protocol::Instance::parse("test", "Noise_XX_x25519_ChaChaPoly_BLAKE2b")
+                .unwrap()
+                .validate()
+                .unwrap(),
+            true,
+            Vec::new(),
+            Vec::new(),
+            (
+                cipher_state::secret_key(&[1; KEY_SIZE]),
+                cipher_state::secret_key(&[2; KEY_SIZE]),
+            ),
+        );
+        assert_wiped_on_drop(&session.initiator_to_responder);
+        assert_wiped_on_drop(&session.responder_to_initiator);
+        assert_wiped_on_drop(&derive_stream_key(&[1; KEY_SIZE], 1));
+        let debug = format!("{session:?}");
+        assert!(!debug.contains("[1, 1"), "{debug}");
     }
 }

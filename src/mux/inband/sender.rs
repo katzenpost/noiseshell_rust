@@ -140,14 +140,29 @@ impl Sender {
     /// should wait for the clock: only a last batch under the record target
     /// waits, unless `everything`. The first frame is always taken, so a
     /// frame larger than the record target still goes out.
+    ///
+    /// A rekey that came due in an earlier batch without room for its
+    /// frame is owed: this batch keeps a frame and the frame's bytes free
+    /// for it, and if not even the first pending frame fits beside it, the
+    /// rekey frame goes out alone. So a rekey is at most one record late.
     fn take_batch(&mut self, everything: bool) -> Result<Option<Batch>, Error> {
         let record_plaintext = self.shared.policy.record_plaintext;
+        let rekey_after_bytes = self.shared.policy.rekey_after_bytes;
+        let rekey_frame = Frame::Rekey
+            .encode()
+            .map_err(|e| Error::Protocol(e.to_string()))?;
+        let rekey_owed = self.sent_since_rekey >= rekey_after_bytes;
+        let (max_frames, reserved) = if rekey_owed {
+            (MAX_FRAMES_PER_RECORD - 1, rekey_frame.len())
+        } else {
+            (MAX_FRAMES_PER_RECORD, 0)
+        };
         let mut state = self.shared.lock();
         let mut items = Vec::new();
         let mut size = ARRAY_HEADER_MAX;
         while let Some(item) = state.pending.front() {
-            let fits = size + item.len() <= record_plaintext;
-            if items.len() == MAX_FRAMES_PER_RECORD || (!items.is_empty() && !fits) {
+            let fits = size + item.len() + reserved <= record_plaintext;
+            if items.len() == max_frames || (!fits && (!items.is_empty() || rekey_owed)) {
                 break;
             }
             size += item.len();
@@ -155,7 +170,10 @@ impl Sender {
             items.extend(state.pending.pop_front());
         }
         let last = state.pending.is_empty();
-        if items.is_empty() || (last && !everything && !self.fills_record(size)) {
+        let rekey_alone = rekey_owed && items.is_empty() && !last;
+        if (items.is_empty() && !rekey_alone)
+            || (last && !everything && !self.fills_record(size + reserved))
+        {
             for item in items.into_iter().rev() {
                 state.pending_bytes += item.len();
                 state.pending.push_front(item);
@@ -165,16 +183,14 @@ impl Sender {
         drop(state);
 
         self.sent_since_rekey += size;
-        let mut rekey = false;
-        if self.sent_since_rekey >= self.shared.policy.rekey_after_bytes {
-            let frame = Frame::Rekey
-                .encode()
-                .map_err(|e| Error::Protocol(e.to_string()))?;
-            if size + frame.len() <= record_plaintext {
-                items.push(frame);
-                rekey = true;
-                self.sent_since_rekey = 0;
-            }
+        // Owed, there is room by construction; newly due, only if it fits.
+        let rekey = self.sent_since_rekey >= rekey_after_bytes
+            && (rekey_owed
+                || (items.len() < MAX_FRAMES_PER_RECORD
+                    && size + rekey_frame.len() <= record_plaintext));
+        if rekey {
+            items.push(rekey_frame);
+            self.sent_since_rekey = 0;
         }
         Ok(Some(Batch {
             plaintext: batch::encode(&items),
@@ -263,12 +279,25 @@ mod tests {
     /// `frames`. Returns the frames of the first record it writes (none if
     /// it wrote nothing in time) and how often it woke.
     fn first_record(record_plaintext: usize, frames: &[Frame]) -> (Vec<Frame>, usize) {
+        let (mut records, wakeups) = records(record_plaintext, usize::MAX, frames, 1);
+        (records.pop().unwrap_or_default(), wakeups)
+    }
+
+    /// As [`first_record`], with a rekey threshold, for the first `count`
+    /// records; the reading side rekeys after each record carrying a rekey
+    /// frame.
+    fn records(
+        record_plaintext: usize,
+        rekey_after_bytes: usize,
+        frames: &[Frame],
+        count: usize,
+    ) -> (Vec<Vec<Frame>>, usize) {
         let policy = Policy {
-            window: 1 << 20,
+            window: 1 << 30,
             collection_delay: CLOCK,
             send_interval: CLOCK,
             record_plaintext,
-            rekey_after_bytes: usize::MAX,
+            rekey_after_bytes,
         };
         let sink = Sink::default();
         let shared = Arc::new(Shared::new(Box::new(sink.clone()), policy));
@@ -284,23 +313,32 @@ mod tests {
             }
         }
 
-        let mut record = Vec::new();
-        let written = sink.wait_for(LENGTH_PREFIX_SIZE, PROMPTLY);
-        if written.len() >= LENGTH_PREFIX_SIZE {
-            let prefix = written[..LENGTH_PREFIX_SIZE].try_into().unwrap();
+        let mut records = Vec::new();
+        let mut cipher = CipherState::new(Cipher::ChaChaPoly, &KEY);
+        let mut offset = 0;
+        while records.len() < count {
+            let written = sink.wait_for(offset + LENGTH_PREFIX_SIZE, PROMPTLY);
+            if written.len() < offset + LENGTH_PREFIX_SIZE {
+                break;
+            }
+            let prefix = written[offset..][..LENGTH_PREFIX_SIZE].try_into().unwrap();
             let len = u32::from_be_bytes(prefix) as usize;
-            let written = sink.wait_for(LENGTH_PREFIX_SIZE + len, PROMPTLY);
-            let plaintext = CipherState::new(Cipher::ChaChaPoly, &KEY)
-                .decrypt(&[], &written[LENGTH_PREFIX_SIZE..][..len])
-                .unwrap();
-            record = batch::decode(&plaintext).unwrap();
+            offset += LENGTH_PREFIX_SIZE;
+            let written = sink.wait_for(offset + len, PROMPTLY);
+            let plaintext = cipher.decrypt(&[], &written[offset..][..len]).unwrap();
+            offset += len;
+            let record = batch::decode(&plaintext).unwrap();
+            if record.contains(&Frame::Rekey) {
+                cipher.rekey();
+            }
+            records.push(record);
         }
         // Give a spinning sender time to show itself.
         thread::sleep(Duration::from_millis(200));
         let wakeups = shared.lock().sender_wakeups;
         shared.fail(Error::Closed);
         sender.join().unwrap();
-        (record, wakeups)
+        (records, wakeups)
     }
 
     #[test]
@@ -333,6 +371,46 @@ mod tests {
         let (record, wakeups) = first_record(ARRAY_HEADER_MAX + encoded_len(&frames) + 1, &frames);
         assert!(record.is_empty(), "sent before the clock");
         assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    fn rekey_len() -> usize {
+        encoded_len(&[Frame::Rekey])
+    }
+
+    /// A rekey on a batch already holding the most frames a record may
+    /// carry waits for the next record rather than making one the reader
+    /// rejects.
+    #[test]
+    fn a_rekey_never_exceeds_the_frame_limit() {
+        let frames = vec![data(4); MAX_FRAMES_PER_RECORD + 1];
+        let record_plaintext =
+            ARRAY_HEADER_MAX + encoded_len(&frames[..MAX_FRAMES_PER_RECORD]) + rekey_len();
+        let (records, wakeups) = records(record_plaintext, 1, &frames, 1);
+        assert_eq!(records, [vec![data(4); MAX_FRAMES_PER_RECORD]]);
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    /// Records packed to the target leave no room for a rekey frame; the
+    /// next record keeps room for it.
+    #[test]
+    fn tightly_packed_records_do_not_starve_a_rekey() {
+        let frames = vec![data(100); 9];
+        let record_plaintext = ARRAY_HEADER_MAX + encoded_len(&frames[..3]);
+        let (records, wakeups) = records(record_plaintext, 1, &frames, 2);
+        assert_eq!(records.len(), 2, "records sent");
+        assert!(!records[0].contains(&Frame::Rekey));
+        assert_eq!(records[1].last(), Some(&Frame::Rekey));
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    /// An owed rekey goes out alone when even the next frame does not fit
+    /// beside it.
+    #[test]
+    fn an_owed_rekey_goes_alone_before_an_oversized_frame() {
+        let frames = [data(100), data(200)];
+        let record_plaintext = ARRAY_HEADER_MAX + encoded_len(&frames[..1]);
+        let (records, _) = records(record_plaintext, 1, &frames, 2);
+        assert_eq!(records, [vec![data(100)], vec![Frame::Rekey]]);
     }
 
     #[test]

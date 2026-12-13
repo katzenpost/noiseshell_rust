@@ -2,7 +2,7 @@
 //! and checks the output formats of the Go binary.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -231,6 +231,48 @@ fn passphrase_from_a_file_descriptor() {
     keyfile::load(&out).unwrap().decrypt(b"fdpass").unwrap();
 }
 
+/// `--passphrase-fd` borrows the descriptor: given stdout, a read-write
+/// file holding the passphrase, it reads it and still prints there after.
+#[test]
+fn passphrase_fd_leaves_the_descriptor_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let stdout_path = dir.path().join("stdout");
+    let mut stdout = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&stdout_path)
+        .unwrap();
+    stdout.write_all(b"fdpass\n").unwrap();
+    stdout.seek(SeekFrom::Start(0)).unwrap();
+    let output = keygen()
+        .args(with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "nike",
+            "--scheme",
+            "x25519",
+            "--out",
+            path(&out),
+            "--passphrase-fd",
+            "1",
+        ]))
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = fs::read_to_string(&stdout_path).unwrap();
+    assert!(printed.starts_with("fdpass\nprivate key: "), "{printed:?}");
+    keyfile::load(&out).unwrap().decrypt(b"fdpass").unwrap();
+}
+
 #[test]
 fn key_new_defaults_to_the_xdg_keys_dir() {
     let data = tempfile::tempdir().unwrap();
@@ -281,6 +323,49 @@ fn key_new_rejects_bad_arguments() {
         args.extend(["--out", path(&out)]);
         fail(&args);
     }
+}
+
+/// `key new` refuses an existing key or `.pub` before it reads a
+/// passphrase: here a missing passphrase file is never opened.
+#[test]
+fn key_new_refuses_an_existing_key_before_the_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let missing = dir.path().join("no-such-passphrase");
+    for existing in [out.clone(), dir.path().join("k.pub")] {
+        fs::write(&existing, b"").unwrap();
+        let stderr = fail(&with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "nike",
+            "--scheme",
+            "x25519",
+            "--out",
+            path(&out),
+            "--passphrase-file",
+            path(&missing),
+        ]));
+        assert!(
+            stderr.contains(path(&existing)) && stderr.contains("exists"),
+            "{stderr}"
+        );
+        fs::remove_file(&existing).unwrap();
+    }
+}
+
+/// `key fingerprint` reads no more of a file than `keyfile::load` would.
+#[test]
+fn fingerprint_refuses_an_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(keyfile::MAX_PEM_SIZE + 1)
+        .unwrap();
+    let stderr = fail(&["key", "fingerprint", path(&big)]);
+    let expected = format!("exceeds {} bytes", keyfile::MAX_PEM_SIZE);
+    assert!(stderr.contains(&expected), "{stderr}");
 }
 
 #[test]
