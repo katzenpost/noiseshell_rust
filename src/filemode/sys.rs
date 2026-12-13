@@ -14,7 +14,13 @@ use super::wire::{StatvfsResult, Time};
 /// Why a constrained open failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum OpenError {
-    /// A symlink would lead above the directory.
+    /// A symlink would lead above the directory. Only the
+    /// beneath-constrained lookups (Linux, FreeBSD) report it; elsewhere a
+    /// symlink is never followed and fails as `ELOOP` instead.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "android", target_os = "freebsd")),
+        expect(dead_code)
+    )]
     Escape,
     /// The open failed.
     Os(Errno),
