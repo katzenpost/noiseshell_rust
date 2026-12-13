@@ -18,6 +18,8 @@
 //! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
 //! - [`mux`]: channels over one Noise stream (the in-band multiplexer).
 //! - [`filemode`]: the file transfer protocol on a `file` channel.
+//! - [`forward`]: TCP port forwarding on `direct_tcp` and `forwarded_tcp`
+//!   channels.
 //!
 //! noisesh runs on Unix only (Linux, FreeBSD, macOS; other BSDs best
 //! effort): key files, sockets and `--passphrase-fd` use Unix interfaces.
@@ -36,6 +38,7 @@ pub mod channel;
 pub mod config;
 pub mod conn;
 pub mod filemode;
+pub mod forward;
 pub mod frame;
 pub mod hostline;
 pub mod keyfile;
