@@ -122,6 +122,8 @@ pub struct Error {
     what: String,
 }
 
+// Unused where the platform has no mechanism (macOS).
+#[cfg_attr(not(any(target_os = "freebsd", target_os = "linux")), allow(dead_code))]
 fn fail(role: &str, what: impl std::fmt::Display) -> Error {
     Error {
         role: role.to_string(),
