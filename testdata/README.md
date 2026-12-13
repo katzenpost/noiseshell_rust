@@ -1,15 +1,18 @@
 # Test vectors
 
-The phase 1 vectors come from noiseshell_go, branch `phase1-protocol` (PR #2),
-commit `b72e98b4bc793eac21a7fc97d5599a22f6a48d7fd83ba5defc7103603e50ce58`.
+All vectors come from noiseshell_go at the merge of its phase 2 (PR #4,
+`phase2-pty-master`), commit
+`1bf206e1542674de19047f23dcecb0cecfdfa21368df40e61e8170de44e64f9b`. The
+phase 1 files are unchanged from PR #2 (`b72e98b4bc79`); phase 2 added
+the pty modes body, the hello payload and the channel frame sequences.
 
 | File | Source | Read by |
 |---|---|---|
 | `keyfile_vectors.json` | `keyfile/testdata/vectors.json`, copied unchanged | `tests/keyfile.rs` |
 | `handshake.json` | `noise/testdata/handshake.json`, copied unchanged | `tests/handshake_vectors.rs` |
-| `frames.json` | printed by `interop/go/framevectors` (Go's `frame.Marshal` and `channel.EncodeRequest`) run in that checkout | `tests/frame.rs`, `tests/channel.rs` |
+| `frames.json` | printed by `interop/go/framevectors` (Go's `frame.Marshal`, `channel.EncodeRequest` and `noise.HelloPayloads`) run in that checkout | `tests/frame.rs`, `tests/channel.rs` |
 
-`interop/vectors.sh <noiseshell_go checkout>` regenerates all three and
+`interop/vectors.sh <noiseshell_go checkout>` regenerates them and
 compares them with these files.
 
 The agent and file mode vectors come from noiseshell_go `main`, commit

@@ -1,7 +1,7 @@
 // Command framevectors prints the Go reference encodings of every frame
-// kind and every session request body as JSON. interop/vectors.sh copies
-// it into a noiseshell_go checkout and runs it there; the output is
-// testdata/frames.json.
+// kind, every session request body and the hello payload as JSON.
+// interop/vectors.sh copies it into a noiseshell_go checkout and runs it
+// there; the output is testdata/frames.json.
 package main
 
 import (
@@ -11,6 +11,7 @@ import (
 
 	"github.com/katzenpost/noiseshell_go/channel"
 	"github.com/katzenpost/noiseshell_go/frame"
+	"github.com/katzenpost/noiseshell_go/noise"
 )
 
 type vector struct {
@@ -21,6 +22,7 @@ type vector struct {
 type output struct {
 	Frames   []vector `json:"frames"`
 	Requests []vector `json:"requests"`
+	Hello    []vector `json:"hello"`
 }
 
 func main() {
@@ -56,6 +58,7 @@ func main() {
 	}{
 		{"pty", &channel.PTY{Term: "xterm-256color", Cols: 80, Rows: 24, XPixels: 640, YPixels: 480}},
 		{"pty_no_pixels", &channel.PTY{Term: "vt100", Cols: 80, Rows: 24}},
+		{"pty_modes", &channel.PTY{Term: "xterm", Cols: 80, Rows: 24, Modes: map[uint8]uint32{1: 3, 3: 127, 53: 1, 72: 0, 128: 38400, 129: 38400}}},
 		{"env", &channel.Env{Name: "GIT_PROTOCOL", Value: "version=2"}},
 		{"shell", &channel.Shell{}},
 		{"exec", &channel.Exec{Command: "rsync --server --sender . /src"}},
@@ -80,6 +83,13 @@ func main() {
 			panic(err)
 		}
 		out.Requests = append(out.Requests, vector{b.name, hex.EncodeToString(p)})
+	}
+	for _, user := range []string{"d", "user-with-a-long-name"} {
+		p, err := noise.HelloPayloads(&noise.Hello{User: user})
+		if err != nil {
+			panic(err)
+		}
+		out.Hello = append(out.Hello, vector{user, hex.EncodeToString(p[noise.HelloMessageIndex])})
 	}
 	enc := json.NewEncoder(os.Stdout)
 	enc.SetIndent("", "  ")
