@@ -96,7 +96,10 @@ builds the whole setup the same way.
   native one (`native`, one QUIC stream per channel) and the types that
   are either.
 - `src/transport/`: `tcp` (and unix sockets), `socks` (SOCKS5 client),
-  `quic` (quinn + rustls; the only async code), the registry.
+  `quic` (quinn + rustls), the registry, and with the `pigeonhole` cargo
+  feature the experimental `pigeonhole` transport (a Katzenpost
+  pigeonhole service and its client, docs/README.md); quic and pigeonhole
+  are the only async code.
 - `src/conn.rs`: dial and accept: handshake with the hello, host key
   policy, authorization.
 - `src/config/`: client and server TOML, known_hosts, authorized keys,
@@ -175,6 +178,9 @@ cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test                                    # includes tests/e2e.rs (rsync, git when installed)
 NOISESH_ALL_SCHEMES=1 cargo test --test handshake   # every registered scheme, slow
+cargo clippy --features pigeonhole --all-targets -- -D warnings
+cargo test --features pigeonhole              # the pigeonhole transport, over an in-memory mixnet
+NOISESH_TEST_KPCLIENTD=/path/kpclientd.sock cargo test --features pigeonhole --test pigeonhole_live
 interop/vectors.sh ../noiseshell_go           # testdata/ against a Go checkout
 interop/keyfile-interop.sh ../noiseshell_go   # needs Go
 interop/session-interop.sh ../noiseshell_go   # needs Go

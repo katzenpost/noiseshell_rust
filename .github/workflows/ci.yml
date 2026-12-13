@@ -54,6 +54,29 @@ jobs:
       - name: Test
         run: cargo test
 
+  pigeonhole:
+    # The experimental pigeonhole transport is built only with this
+    # feature; its tests run over the service framework's in-memory
+    # mixnet.
+    name: pigeonhole (--features pigeonhole)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --features pigeonhole --all-targets -- -D warnings
+      - name: Docs
+        run: cargo doc --no-deps --lib --features pigeonhole
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Test
+        run: cargo test --features pigeonhole
+
   freebsd:
     name: freebsd
     runs-on: ubuntu-latest

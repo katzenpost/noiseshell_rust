@@ -7,8 +7,10 @@ has them at its phase 2 merge, and, from the spec on noiseshell_go's
 `main`, section 12 (the agent), the socket ownership rules of section 10,
 file mode (section 6, in the library and in `noisesh file` and
 `noiseshd`), port forwarding (section 5.2) and the fingerprint words and
-identicon. Where the two implementations differ, the differences are
-below. None changes a byte on the wire for inputs Go produces.
+identicon, and, behind the `pigeonhole` feature, section 13 as
+noiseshell_go's `main` has it since its pigeonhole service rewrite (below).
+Where the two implementations differ, the differences are below. None changes a
+byte on the wire for inputs Go produces.
 
 ## Handshake
 
@@ -271,3 +273,75 @@ differences remain; none is visible on the wire to a Go peer.
   empty and `TERM` other than `dumb`, as in Go.
 - `noiseshd --config` is accepted before or after `fingerprint`; Go's
   `fingerprint` takes its own `--config`.
+
+## Pigeonhole transport (experimental)
+
+`transport::pigeonhole` is built only with `cargo build --features
+pigeonhole` (Go: `-tags pigeonhole`). A default build compiles and links
+none of it: `pigeonhole` is not in its registry, and naming it says which
+feature builds it, as Go's registry names the tag. Cargo still fetches the
+feature's git dependencies to resolve `Cargo.lock`.
+
+The design is noiseshell_go's pigeonhole transport since its PR #55
+(734bb3d on its `main`, spec section 13 there): noiseshd is
+a Katzenpost pigeonhole service and noisesh its client, on
+pigeonhole_protocols' service framework, layer 0 version 0, at e58c75e,
+the commit the Go side pins (the Rust `pigeonservice` module, with its
+thin client backend for kpclientd). A listener's address is
+`pigeonhole:<service id>`; noisesh looks the service up in the service
+directories and dials it through a voucher router; each connection is one
+framework session, carrying `protocols::stream` boxes (a flags byte, bit 0
+on the sender's last box, then data), with an end box on close within 60
+s. `noiseshd pigeonhole id [--listener LABEL]` prints the address. The
+`[[host]]` entry names only `daemon`; the `[[listener]]` names `daemon`
+and `state_dir`, the service's key and database being in
+`state_dir/<label>`. The transport Go had before (an operator-minted Contact Voucher, links
+with numbered connections, `noiseshd pigeonhole voucher new|list|revoke`,
+a host's `voucher_file` and `state_dir`) is not ported.
+
+- Go-Rust interop over pigeonhole is untested: both sides build on the
+  same framework version, box form, address and config, but no test has
+  run the two against each other yet; noiseshell_go `main` now has the
+  Go side to test against.
+- The tokio runtime the framework needs is confined to
+  `transport::pigeonhole` (one process-wide runtime, as for QUIC); every
+  call blocks on it from the caller's thread and gives up when its `Ctx`
+  (Go: context) ends. A send cut short goes on in the background, and the
+  next send waits for it, so boxes stay in order.
+- `noiseshd pigeonhole id` reads an existing service key without
+  kpclientd; the first time it needs the listener's kpclientd, because the
+  Rust framework makes its NIKE keys in the daemon. Go's makes the key
+  locally. The key files (`service.private.pem`, `service.public.pem`,
+  hpqc PEM) are the same in both; the framework databases are not, so a
+  listener's directory moves between the implementations with its sessions
+  lost (they do not outlive a restart either way).
+- Every 64 boxes a connection sends, it lets the framework forget the
+  boxes it sent before (the framework rewrites a session's sent boxes for a
+  week, for a peer that is offline; a noisesh peer is online). Go's
+  transport keeps the framework's retention.
+- `daemon` takes Go's forms (`unix:path` or a path, `tcp:host:port`) and
+  `@name` for a Linux abstract socket; a relative path is taken from the
+  current directory.
+- `Transport::dial`'s timeout does not bound a pigeonhole dial (minutes);
+  the process's interrupt ends it, as Go's dial runs until its context
+  ends. `set_timeout` bounds each read and write where Go sets a deadline.
+- There are no pigeonhole test vectors: the box form is the framework's
+  own (`protocols::stream::encode`), and the tests check the boxes the
+  in-memory network stores.
+- Testing: `cargo test --features pigeonhole` runs the transport tests
+  (`tests/pigeonhole.rs`) and the whole session suite (`tests/session.rs`)
+  over the framework's in-memory network with its own voucher routers and
+  service directory (`pigeonservice::testkit`), and noisesh's dial and
+  noiseshd's accept with an exec and a pty session. The binaries reach
+  the mixnet only through a kpclientd, and the framework's out-of-process
+  sim (`transport::remote`) serves no routers or directories, so the
+  binaries themselves are not run over the sim. `tests/pigeonhole_live.rs`
+  is Go's `TestLiveKPClientd`: set `NOISESH_TEST_KPCLIENTD` to a running
+  kpclientd's socket on a mixnet whose service nodes run katzenpost's
+  `voucher-router` and `service-directory` plugins, and run `cargo test
+  --features pigeonhole --test pigeonhole_live -- --nocapture` (many
+  minutes). thin_client's `check-live.sh` shows how to build and start a
+  kpclientd for a public network; Go's `NOISESH_TEST_LOCALNET` harness
+  builds katzenpost's Go localnet in process and is not ported.
+- Privilege separation is not in this crate yet; a pigeonhole listener
+  runs under `--no-privsep` like every other.
