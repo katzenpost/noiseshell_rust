@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 pub mod e2e;
 pub mod filemode;
+pub mod phase4;
 pub mod scenarios;
 pub mod socks5;
 
