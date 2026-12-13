@@ -1,0 +1,431 @@
+//! The noisesh-keygen command line. Mirrors `cmd/noisesh-keygen/main_test.go`
+//! and checks the output formats of the Go binary.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+
+use noisesh::keyfile::{self, KeyKind};
+use noisesh::protocol::ProtocolFile;
+
+const FAST_KDF: [&str; 4] = ["--kdf-memory", "1024", "--kdf-time", "1"];
+const PQ_STRING: &str = "Noise_pqXX_MLKEM768-X25519_ChaChaPoly_BLAKE2b";
+
+fn keygen() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_noisesh-keygen"));
+    command
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CONFIG_HOME");
+    command
+}
+
+fn run(args: &[&str]) -> Output {
+    keygen().args(args).output().unwrap()
+}
+
+fn succeed(args: &[&str]) -> String {
+    let output = run(args);
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn fail(args: &[&str]) -> String {
+    let output = run(args);
+    assert!(!output.status.success(), "{args:?} succeeded");
+    String::from_utf8(output.stderr).unwrap()
+}
+
+fn with_fast_kdf<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    [args, &FAST_KDF].concat()
+}
+
+fn path(p: &Path) -> &str {
+    p.to_str().unwrap()
+}
+
+#[test]
+fn key_new_without_passphrase() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let args = with_fast_kdf(&[
+        "key",
+        "new",
+        "--kind",
+        "nike",
+        "--scheme",
+        "x25519",
+        "--out",
+        path(&out),
+        "--no-passphrase",
+        "--comment",
+        "c@h",
+    ]);
+    let stdout = succeed(&args);
+
+    let file = keyfile::load(&out).unwrap();
+    let h = &file.header;
+    assert_eq!(
+        (
+            h.kind,
+            h.scheme.as_str(),
+            h.comment.as_str(),
+            h.kdf.m_kib,
+            h.kdf.t
+        ),
+        (KeyKind::Nike, "x25519", "c@h", 1024, 1)
+    );
+    file.decrypt(b"").unwrap();
+    let public_path = format!("{}.pub", path(&out));
+    assert_eq!(
+        stdout,
+        format!(
+            "private key: {}\npublic key:  {public_path}\nfingerprint: {} x25519\n",
+            path(&out),
+            h.fingerprint()
+        )
+    );
+    assert!(
+        fs::read_to_string(&public_path)
+            .unwrap()
+            .contains("X25519 PUBLIC KEY")
+    );
+
+    let stderr = fail(&with_fast_kdf(&[
+        "key",
+        "new",
+        "--kind",
+        "nike",
+        "--scheme",
+        "x25519",
+        "--out",
+        path(&out),
+        "--no-passphrase",
+    ]));
+    assert!(
+        stderr.starts_with("noisesh-keygen: ") && stderr.contains("exists"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn passphrase_file_and_key_subcommands() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let pass = dir.path().join("pass");
+    fs::write(&pass, "hunter2\n").unwrap();
+    succeed(&with_fast_kdf(&[
+        "key",
+        "new",
+        "--kind",
+        "kem",
+        "--scheme",
+        "MLKEM768-X25519",
+        "--out",
+        path(&out),
+        "--passphrase-file",
+        path(&pass),
+    ]));
+    let file = keyfile::load(&out).unwrap();
+    file.decrypt(b"hunter2")
+        .expect("one trailing newline is stripped");
+
+    assert_eq!(
+        succeed(&["key", "pub", path(&out)]),
+        file.header.public_pem().unwrap()
+    );
+    assert_eq!(
+        succeed(&["key", "fingerprint", path(&out)]),
+        format!("{} MLKEM768-X25519\n", file.header.fingerprint())
+    );
+    assert_eq!(
+        succeed(&["key", "fingerprint", &format!("{}.pub", path(&out))]),
+        format!("{} MLKEM768-X25519\n", file.header.fingerprint())
+    );
+
+    let new_pass = dir.path().join("newpass");
+    fs::write(&new_pass, "s3cret").unwrap();
+    let stdout = succeed(&with_fast_kdf(&[
+        "key",
+        "passwd",
+        path(&out),
+        "--passphrase-file",
+        path(&pass),
+        "--new-passphrase-file",
+        path(&new_pass),
+    ]));
+    assert_eq!(stdout, format!("passphrase changed: {}\n", path(&out)));
+    let changed = keyfile::load(&out).unwrap();
+    assert_eq!(
+        changed.decrypt(b"s3cret").unwrap().public,
+        file.header.public
+    );
+    assert_ne!(
+        changed.header.kdf.salt, file.header.kdf.salt,
+        "a fresh salt"
+    );
+
+    let stderr = fail(&[
+        "key",
+        "passwd",
+        path(&out),
+        "--passphrase-file",
+        path(&pass),
+        "--new-passphrase-file",
+        path(&new_pass),
+    ]);
+    assert!(stderr.contains("wrong passphrase"), "{stderr}");
+}
+
+#[test]
+fn an_empty_passphrase_needs_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = dir.path().join("empty");
+    fs::write(&empty, "\n").unwrap();
+    let out = dir.path().join("k");
+    let stderr = fail(&with_fast_kdf(&[
+        "key",
+        "new",
+        "--kind",
+        "nike",
+        "--scheme",
+        "x25519",
+        "--out",
+        path(&out),
+        "--passphrase-file",
+        path(&empty),
+    ]));
+    assert!(
+        stderr.contains("empty passphrase; pass --no-passphrase"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn passphrase_from_a_file_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let mut child = keygen()
+        .args(with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "nike",
+            "--scheme",
+            "x25519",
+            "--out",
+            path(&out),
+            "--passphrase-fd",
+            "0",
+        ]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"fdpass\n").unwrap();
+    assert!(child.wait().unwrap().success());
+    keyfile::load(&out).unwrap().decrypt(b"fdpass").unwrap();
+}
+
+#[test]
+fn key_new_defaults_to_the_xdg_keys_dir() {
+    let data = tempfile::tempdir().unwrap();
+    let output = keygen()
+        .env("XDG_DATA_HOME", data.path())
+        .args(with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "kem",
+            "--scheme",
+            "mlkem768-x25519",
+            "--no-passphrase",
+        ]))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(data.path().join("noisesh/keys/id_mlkem768-x25519").exists());
+}
+
+#[test]
+fn key_new_rejects_bad_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["key", "new", "--kind", "kem", "--no-passphrase"],
+        vec!["key", "new", "--scheme", "x25519", "--no-passphrase"],
+        vec![
+            "key",
+            "new",
+            "--kind",
+            "rsa",
+            "--scheme",
+            "x25519",
+            "--no-passphrase",
+        ],
+        vec![
+            "key",
+            "new",
+            "--kind",
+            "kem",
+            "--scheme",
+            "nope",
+            "--no-passphrase",
+        ],
+    ] {
+        let out = dir.path().join(args.join("-"));
+        let mut args = with_fast_kdf(&args);
+        args.extend(["--out", path(&out)]);
+        fail(&args);
+    }
+}
+
+#[test]
+fn fingerprint_of_an_ambiguous_public_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    succeed(&with_fast_kdf(&[
+        "key",
+        "new",
+        "--kind",
+        "nike",
+        "--scheme",
+        "x25519",
+        "--out",
+        path(&out),
+        "--no-passphrase",
+    ]));
+    let fingerprint = keyfile::load(&out).unwrap().header.fingerprint();
+    assert_eq!(
+        succeed(&["key", "fingerprint", &format!("{}.pub", path(&out))]),
+        format!("{fingerprint} x25519 (keyfile: scheme is registered as both a NIKE and a KEM)\n")
+    );
+}
+
+#[test]
+fn protocol_new_show_import() {
+    let dir = tempfile::tempdir().unwrap();
+    let pq = dir.path().join("pq.toml");
+    let stdout = succeed(&[
+        "protocol",
+        "new",
+        "--kind",
+        "pqnoise",
+        "--kem",
+        "MLKEM768-X25519",
+        "--name",
+        "pq-default",
+        "--out",
+        path(&pq),
+    ]);
+    assert_eq!(stdout, format!("{}\n{PQ_STRING}\n", path(&pq)));
+    assert_eq!(
+        succeed(&["protocol", "show", path(&pq)]),
+        format!("{PQ_STRING}\n")
+    );
+    let file = ProtocolFile::from_toml(&fs::read_to_string(&pq).unwrap()).unwrap();
+    assert_eq!(
+        (
+            file.protocol.name.as_str(),
+            file.protocol.cipher.as_str(),
+            file.protocol.hash.as_str()
+        ),
+        ("pq-default", "ChaChaPoly", "BLAKE2b")
+    );
+
+    let imported = dir.path().join("imported.toml");
+    succeed(&[
+        "protocol",
+        "import",
+        "Noise_XX_x25519_AESGCM_SHA256",
+        "--name",
+        "classic",
+        "--out",
+        path(&imported),
+    ]);
+    assert_eq!(
+        succeed(&["protocol", "show", path(&imported)]),
+        "Noise_XX_x25519_AESGCM_SHA256\n"
+    );
+
+    let classical = dir.path().join("c.toml");
+    succeed(&[
+        "protocol",
+        "new",
+        "--kind",
+        "noise",
+        "--nike",
+        "x448",
+        "--cipher",
+        "AESGCM",
+        "--hash",
+        "SHA512",
+        "--name",
+        "c",
+        "--out",
+        path(&classical),
+    ]);
+    assert_eq!(
+        succeed(&["protocol", "show", path(&classical)]),
+        "Noise_XX_x448_AESGCM_SHA512\n"
+    );
+
+    let stderr = fail(&[
+        "protocol",
+        "import",
+        "Noise_IK_x25519_ChaChaPoly_BLAKE2b",
+        "--out",
+        path(&dir.path().join("x.toml")),
+    ]);
+    assert!(stderr.contains("invalid protocol instance"), "{stderr}");
+    let stderr = fail(&[
+        "protocol",
+        "new",
+        "--kind",
+        "pqnoise",
+        "--nike",
+        "x25519",
+        "--out",
+        path(&dir.path().join("y.toml")),
+    ]);
+    assert!(stderr.contains("invalid protocol instance"), "{stderr}");
+    let stderr = fail(&[
+        "protocol",
+        "new",
+        "--kind",
+        "noise",
+        "--nike",
+        "x25519",
+        "--out",
+        path(&pq),
+    ]);
+    assert!(stderr.contains("exists"), "{stderr}");
+}
+
+#[test]
+fn protocol_import_defaults_to_the_xdg_config_dir() {
+    let config = tempfile::tempdir().unwrap();
+    let output = keygen()
+        .env("XDG_CONFIG_HOME", config.path())
+        .args(["protocol", "import", PQ_STRING, "--name", "pq-default"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let written = config.path().join("noisesh/protocols/pq-default.toml");
+    assert_eq!(
+        succeed(&["protocol", "show", path(&written)]),
+        format!("{PQ_STRING}\n")
+    );
+}
+
+#[test]
+fn version_completion_and_stubs() {
+    assert!(succeed(&["--version"]).starts_with("noisesh-keygen version "));
+    assert!(succeed(&["completion", "bash"]).contains("noisesh-keygen"));
+    assert!(
+        fail(&["host", "add", "noisesh://h:1/#proto=x"]).contains("not implemented in this phase")
+    );
+}

@@ -1,0 +1,39 @@
+//! noisesh: a remote shell over a post-quantum Noise handshake.
+//!
+//! This crate is the Rust implementation of the noisesh protocol. Its wire
+//! and on-disk formats are those of the Go reference implementation,
+//! `noiseshell_go`, whose `docs/spec` is the source of truth; the test
+//! vectors in `testdata/` come from it.
+//!
+//! The layers, bottom up:
+//!
+//! - [`protocol`]: the `[protocol]` TOML table and its canonical Noise
+//!   protocol string.
+//! - [`keyfile`]: passphrase-protected private key files and fingerprints.
+//! - [`agent`]: the static key behind a small trait, so that a key agent can
+//!   hold it.
+//! - [`noise`]: the XX and pqXX handshakes, transport cipher states and
+//!   per-stream keys.
+//! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
+//! - [`mux`]: channels over one Noise stream (the in-band multiplexer).
+//!
+//! noisesh runs on Unix only (Linux, FreeBSD, macOS; other BSDs best
+//! effort): key files, sockets and `--passphrase-fd` use Unix interfaces.
+
+#[cfg(not(unix))]
+compile_error!(
+    "noisesh supports Unix only (Linux, FreeBSD, macOS; other BSDs best effort); \
+     Windows and other non-Unix targets are not supported"
+);
+
+pub mod agent;
+pub mod cbor;
+pub mod channel;
+pub mod config;
+pub mod frame;
+pub mod keyfile;
+pub mod mux;
+pub mod noise;
+pub mod protocol;
+mod random;
+pub mod schemes;

@@ -1,0 +1,130 @@
+{
+  "frames": [
+    {
+      "name": "open",
+      "hex": "a2000101a40001016773657373696f6e021a0020000003a10001"
+    },
+    {
+      "name": "open_no_params",
+      "hex": "a2000101a3001a00011170016466696c65021a00010000"
+    },
+    {
+      "name": "open_ok",
+      "hex": "a2000201a300010107021a00200000"
+    },
+    {
+      "name": "open_err",
+      "hex": "a2000301a30001010202626e6f"
+    },
+    {
+      "name": "data",
+      "hex": "a2000401a20001014568656c6c6f"
+    },
+    {
+      "name": "data_empty",
+      "hex": "a2000401a200010140"
+    },
+    {
+      "name": "stderr",
+      "hex": "a2000501a2000101447761726e"
+    },
+    {
+      "name": "credit",
+      "hex": "a2000601a2000101198000"
+    },
+    {
+      "name": "eof",
+      "hex": "a2000701a10001"
+    },
+    {
+      "name": "eor",
+      "hex": "a2000801a10001"
+    },
+    {
+      "name": "close",
+      "hex": "a2000901a1001affffffff"
+    },
+    {
+      "name": "request",
+      "hex": "a2000a01a40001010902646578656303a10001"
+    },
+    {
+      "name": "reply",
+      "hex": "a2000b01a30001010902f5"
+    },
+    {
+      "name": "reply_params",
+      "hex": "a2000b01a40001010a02f403a10001"
+    },
+    {
+      "name": "global",
+      "hex": "a2000c01a2000301696b656570616c697665"
+    },
+    {
+      "name": "global_reply",
+      "hex": "a2000d01a3000301f402a10001"
+    },
+    {
+      "name": "rekey",
+      "hex": "a2000e01a0"
+    },
+    {
+      "name": "ping",
+      "hex": "a2000f01a0"
+    },
+    {
+      "name": "pong",
+      "hex": "a2001001a0"
+    },
+    {
+      "name": "echo_ack",
+      "hex": "a2001101a20001011b0000010000000000"
+    }
+  ],
+  "requests": [
+    {
+      "name": "pty",
+      "hex": "a5006e787465726d2d323536636f6c6f7201185002181803190280041901e0"
+    },
+    {
+      "name": "pty_no_pixels",
+      "hex": "a300657674313030011850021818"
+    },
+    {
+      "name": "env",
+      "hex": "a2006c4749545f50524f544f434f4c016976657273696f6e3d32"
+    },
+    {
+      "name": "shell",
+      "hex": "a0"
+    },
+    {
+      "name": "exec",
+      "hex": "a100781e7273796e63202d2d736572766572202d2d73656e646572202e202f737263"
+    },
+    {
+      "name": "subsystem",
+      "hex": "a1006466696c65"
+    },
+    {
+      "name": "winch",
+      "hex": "a200188401182b"
+    },
+    {
+      "name": "signal",
+      "hex": "a10063494e54"
+    },
+    {
+      "name": "exit_status",
+      "hex": "a10003"
+    },
+    {
+      "name": "exit_signal",
+      "hex": "a300645345475601f50264626f6f6d"
+    },
+    {
+      "name": "exit_signal_bare",
+      "hex": "a100644b494c4c"
+    }
+  ]
+}
