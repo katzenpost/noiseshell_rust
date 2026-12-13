@@ -60,6 +60,11 @@ fn expect_err<T>(result: std::result::Result<T, impl std::fmt::Display>, want: &
     }
 }
 
+/// A key's private part.
+fn private(key: &Key) -> &[u8] {
+    &key.private
+}
+
 fn load(path: &Path) -> Result<Key> {
     keyfile::load(path)
         .and_then(|f| f.decrypt(b""))
@@ -82,7 +87,7 @@ fn run(socket: &Path, nike_path: &Path, kem_path: &Path) -> Result<()> {
         nike_key.kind,
         &nike_key.scheme,
         &nike_key.comment,
-        &nike_key.private,
+        private(&nike_key),
         Constraints {
             hosts,
             ..Constraints::default()
@@ -93,7 +98,7 @@ fn run(socket: &Path, nike_path: &Path, kem_path: &Path) -> Result<()> {
         kem_key.kind,
         &kem_key.scheme,
         &kem_key.comment,
-        &kem_key.private,
+        private(&kem_key),
         Constraints {
             lifetime_seconds: 3600,
             ..Constraints::default()
