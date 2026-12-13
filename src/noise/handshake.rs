@@ -45,6 +45,8 @@ enum Ephemeral {
 enum StepError {
     /// The static key's holder failed.
     Backend(BackendError),
+    /// The peer revealed a static key other than the pinned one.
+    PeerStatic,
     /// Anything else: on a read the peer's bytes caused it, on a write this
     /// side did.
     Other(String),
@@ -263,6 +265,14 @@ impl Handshake {
                 let encrypted = take(rest, self.public_key_size() + self.tag_size())?;
                 let public = self.symmetric.decrypt_and_hash(encrypted)?;
                 self.check_public_key(&public)?;
+                // Checked here, not at the end, so that an initiator facing
+                // the wrong responder stops before message 3 reveals its own
+                // static key.
+                if let Some(pinned) = &self.pinned_peer_static
+                    && *pinned != public
+                {
+                    return Err(StepError::PeerStatic);
+                }
                 self.remote_static = Some(public);
             }
             Token::Ee | Token::Es | Token::Se => {
@@ -367,11 +377,6 @@ impl Handshake {
         let peer_static = self.remote_static.take().ok_or_else(|| {
             Error::ProtocolMismatch("handshake completed without a peer static key".to_string())
         })?;
-        if let Some(pinned) = &self.pinned_peer_static
-            && *pinned != peer_static
-        {
-            return Err(Error::PeerStatic);
-        }
         Ok(Session::new(
             self.protocol.clone(),
             self.initiator,
@@ -471,6 +476,7 @@ impl StepError {
     fn on_write(self) -> Error {
         match self {
             StepError::Backend(e) => Error::Backend(e),
+            StepError::PeerStatic => Error::PeerStatic,
             StepError::Other(detail) => Error::Write(detail),
         }
     }
@@ -478,6 +484,7 @@ impl StepError {
     fn on_read(self) -> Error {
         match self {
             StepError::Backend(e) => Error::Backend(e),
+            StepError::PeerStatic => Error::PeerStatic,
             StepError::Other(detail) => Error::ProtocolMismatch(detail),
         }
     }
