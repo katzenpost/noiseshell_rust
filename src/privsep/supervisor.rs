@@ -287,7 +287,7 @@ impl Supervisor {
             });
             let mut ended: Option<Error> = None;
             loop {
-                if let Some(e) = roles.iter_mut().find_map(Role::exited) {
+                if let Some(e) = first_exit(&mut roles) {
                     ended = Some(e);
                     break;
                 }
@@ -297,7 +297,7 @@ impl Supervisor {
                         let deadline = Instant::now() + ROLE_EXIT_GRACE;
                         ended = Some(e);
                         while Instant::now() < deadline {
-                            if let Some(exit) = roles.iter_mut().find_map(Role::exited) {
+                            if let Some(exit) = first_exit(&mut roles) {
                                 ended = Some(exit);
                                 break;
                             }
@@ -504,6 +504,16 @@ impl Refusal {
     }
 }
 
+/// The exit that ends the run, if a role has exited: when several are
+/// seen at once, the one that did not exit cleanly, since one role's
+/// death ends the others' conversations (the key role exits 0 once the
+/// transport that talked to it is gone).
+fn first_exit(roles: &mut [Role]) -> Option<Error> {
+    let exits: Vec<(bool, Error)> = roles.iter_mut().filter_map(Role::exited).collect();
+    let cause = exits.iter().position(|(clean, _)| !clean).unwrap_or(0);
+    exits.into_iter().nth(cause).map(|(_, e)| e)
+}
+
 /// A spawned role process.
 struct Role {
     name: &'static str,
@@ -555,14 +565,19 @@ impl Role {
     }
 
     /// The role's exit as an error, once it has exited.
-    fn exited(&mut self) -> Option<Error> {
+    /// The role's exit, once it has exited: whether it was clean (status
+    /// 0), and the error that names it.
+    fn exited(&mut self) -> Option<(bool, Error)> {
         let child = self.child.as_mut()?;
         let status = child.try_wait().ok().flatten()?;
         self.child = None;
-        Some(Error::RoleExited {
-            role: self.name,
-            how: exit_description(status),
-        })
+        Some((
+            status.success(),
+            Error::RoleExited {
+                role: self.name,
+                how: exit_description(status),
+            },
+        ))
     }
 
     /// Asks a role still running to stop (`SIGTERM`), and reaps it.
