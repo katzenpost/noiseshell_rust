@@ -30,6 +30,7 @@ compile_error!(
 
 pub mod agent;
 pub mod cbor;
+pub mod chanfsm;
 pub mod channel;
 pub mod config;
 pub mod filemode;
@@ -40,6 +41,7 @@ pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
+pub mod sessionfsm;
 pub mod sys;
 pub mod unixsock;
 
