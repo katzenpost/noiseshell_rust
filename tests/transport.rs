@@ -101,9 +101,14 @@ fn close_ends_a_blocked_accept() {
 #[test]
 fn registry_names_and_unknown() {
     let registry = Registry::default();
-    assert_eq!(registry.names(), ["quic", "socks", "tcp"]);
+    let names: &[&str] = if cfg!(feature = "pigeonhole") {
+        &["pigeonhole", "quic", "socks", "tcp"]
+    } else {
+        &["quic", "socks", "tcp"]
+    };
+    assert_eq!(registry.names(), names);
     let err = registry.lookup("carrier-pigeon").err().unwrap().to_string();
-    assert!(err.contains("quic, socks, tcp"), "{err}");
+    assert!(err.contains(&names.join(", ")), "{err}");
     assert_eq!(transport::DEFAULT_NAME, "quic");
 }
 
@@ -133,7 +138,11 @@ fn socks_dials_through_the_proxy_by_host_name() {
     let proxy = common::socks5::Server::start();
     let (listener, addr) = echo_listener();
     let port = addr.rsplit(':').next().unwrap();
-    let tr = socks::new(&Options { proxy: proxy.url() }).unwrap();
+    let tr = socks::new(&Options {
+        proxy: proxy.url(),
+        ..Options::default()
+    })
+    .unwrap();
     thread::scope(|s| {
         s.spawn(|| serve_echo(listener.as_ref()));
         let destination = format!("localhost:{port}");
@@ -154,13 +163,21 @@ fn socks_with_username_and_password() {
     let proxy = common::socks5::Server::start_with(Some(("u ser", "p@ss")));
     let (listener, addr) = echo_listener();
     let url = format!("socks5://u%20ser:p%40ss@{}", proxy.addr());
-    let tr = socks::new(&Options { proxy: url }).unwrap();
+    let tr = socks::new(&Options {
+        proxy: url,
+        ..Options::default()
+    })
+    .unwrap();
     thread::scope(|s| {
         s.spawn(|| serve_echo(listener.as_ref()));
         echo_through(&mut dial(tr.as_ref(), &addr, listener.as_ref()));
     });
     let wrong = format!("socks5://u%20ser:nope@{}", proxy.addr());
-    let tr = socks::new(&Options { proxy: wrong }).unwrap();
+    let tr = socks::new(&Options {
+        proxy: wrong,
+        ..Options::default()
+    })
+    .unwrap();
     let err = tr.dial(&addr, WAIT).err().unwrap().to_string();
     assert!(err.contains("authentication failed"), "{err}");
 }
@@ -176,12 +193,17 @@ fn socks_bad_proxy_and_no_listen() {
         "socks5://nohost",
     ] {
         assert!(
-            socks::new(&Options { proxy: bad.into() }).is_err(),
+            socks::new(&Options {
+                proxy: bad.into(),
+                ..Options::default()
+            })
+            .is_err(),
             "{bad:?}"
         );
     }
     let tr = socks::new(&Options {
         proxy: "socks5://127.0.0.1:9".into(),
+        ..Options::default()
     })
     .unwrap();
     assert!(matches!(
@@ -197,7 +219,11 @@ fn socks_refused_destination() {
     let (listener, addr) = echo_listener();
     listener.close();
     drop(listener);
-    let tr = socks::new(&Options { proxy: proxy.url() }).unwrap();
+    let tr = socks::new(&Options {
+        proxy: proxy.url(),
+        ..Options::default()
+    })
+    .unwrap();
     let err = tr.dial(&addr, WAIT).err().unwrap().to_string();
     assert!(err.contains("connection refused"), "{err}");
 }
@@ -212,6 +238,7 @@ fn socks_through_tor_if_running() {
     }
     let tr = socks::new(&Options {
         proxy: "socks5://127.0.0.1:9050".into(),
+        ..Options::default()
     })
     .unwrap();
     // The Tor Project's onion service; only the CONNECT matters.
@@ -255,8 +282,28 @@ fn quic_dials_localhost_over_ipv4() {
 fn quic_parts(conn: Conn) -> Box<quic::Conn> {
     match conn {
         Conn::Quic(q) => q,
-        Conn::Stream(_) => panic!("quic gave a bare stream"),
+        other => panic!("quic gave another kind of connection: {other:?}"),
     }
+}
+
+/// A build without the pigeonhole feature leaves the transport out, and
+/// naming it says which feature builds it.
+#[cfg(not(feature = "pigeonhole"))]
+#[test]
+fn pigeonhole_not_built() {
+    let registry = transport::Registry::default();
+    assert_eq!(registry.names(), ["quic", "socks", "tcp"]);
+    let err = registry.lookup(transport::NAME_PIGEONHOLE).err().unwrap();
+    assert!(matches!(err, transport::Error::NotBuilt { .. }), "{err}");
+    let text = err.to_string();
+    assert!(
+        text.contains("--features pigeonhole") && text.contains("quic, socks, tcp"),
+        "{text}"
+    );
+    assert!(matches!(
+        registry.lookup("carrier-pigeon"),
+        Err(transport::Error::Unknown { .. })
+    ));
 }
 
 #[test]

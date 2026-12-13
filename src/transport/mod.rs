@@ -10,10 +10,17 @@
 //! - [`quic`]: QUIC with a throwaway certificate, one native stream per
 //!   channel and the TLS exporter as the channel binding.
 //!
-//! Everything here blocks and runs on std threads; the QUIC transport
-//! keeps its async runtime to itself.
+//! A build with the `pigeonhole` feature adds the experimental
+//! `pigeonhole` transport over a Katzenpost mixnet; naming it in a build
+//! without the feature fails with [`Error::NotBuilt`].
+//!
+//! Everything here blocks and runs on std threads; the QUIC transport and
+//! the pigeonhole transport's thin client keep their async runtimes to
+//! themselves.
 
 mod cert;
+#[cfg(feature = "pigeonhole")]
+pub mod pigeonhole;
 pub mod quic;
 pub mod socks;
 pub mod tcp;
@@ -32,6 +39,12 @@ pub const NAME_QUIC: &str = "quic";
 pub const NAME_TCP: &str = "tcp";
 /// The `socks` transport name.
 pub const NAME_SOCKS: &str = "socks";
+/// The experimental `pigeonhole` transport name, in every build.
+pub const NAME_PIGEONHOLE: &str = "pigeonhole";
+/// The cargo feature that builds the `pigeonhole` transport.
+pub const FEATURE_PIGEONHOLE: &str = "pigeonhole";
+/// Transports built only with a cargo feature, and the feature.
+const OPTIONAL: &[(&str, &str)] = &[(NAME_PIGEONHOLE, FEATURE_PIGEONHOLE)];
 /// The transport of a `[[host]]` entry that names none.
 pub const DEFAULT_NAME: &str = NAME_QUIC;
 
@@ -46,6 +59,23 @@ pub enum Error {
         /// The registered names.
         valid: String,
     },
+    /// A transport that exists but is not in this build.
+    #[error(
+        "transport: not in this build: transport {name:?} is experimental and built only with \
+         --features {feature} (valid here: {valid})"
+    )]
+    NotBuilt {
+        /// The name asked for.
+        name: String,
+        /// The cargo feature that builds it.
+        feature: String,
+        /// The registered names.
+        valid: String,
+    },
+    /// The pigeonhole transport failed.
+    #[cfg(feature = "pigeonhole")]
+    #[error(transparent)]
+    Pigeonhole(#[from] pigeonhole::Error),
     /// A malformed listen or dial address.
     #[error("{0}")]
     Address(String),
@@ -78,17 +108,25 @@ impl From<Error> for io::Error {
     fn from(e: Error) -> io::Error {
         match e {
             Error::Io(e) => e,
+            #[cfg(feature = "pigeonhole")]
+            Error::Pigeonhole(e) => e.into(),
             other => io::Error::other(other),
         }
     }
 }
 
-/// The settings a `[[host]]` or `[[listener]]` entry can carry; only
-/// `socks` uses the proxy.
+/// The settings a `[[host]]` or `[[listener]]` entry can carry: `socks`
+/// uses the proxy; `pigeonhole` the daemon and, on a listener, the state
+/// directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     /// A SOCKS5 proxy URL such as `socks5://127.0.0.1:9050`.
     pub proxy: String,
+    /// The kpclientd socket: `unix:path` or a path, `tcp:host:port`, or
+    /// `@name` for an abstract socket.
+    pub daemon: String,
+    /// A pigeonhole listener's service key and database, per label.
+    pub state_dir: String,
 }
 
 /// A transport: it dials and listens.
@@ -147,12 +185,15 @@ pub struct Registry {
 }
 
 impl Default for Registry {
-    /// `quic`, `tcp` and `socks`.
+    /// `quic`, `tcp` and `socks`, and `pigeonhole` in a build with its
+    /// feature.
     fn default() -> Registry {
         let mut constructors: BTreeMap<String, Constructor> = BTreeMap::new();
         constructors.insert(NAME_QUIC.to_string(), quic::new);
         constructors.insert(NAME_TCP.to_string(), tcp::new);
         constructors.insert(NAME_SOCKS.to_string(), socks::new);
+        #[cfg(feature = "pigeonhole")]
+        constructors.insert(NAME_PIGEONHOLE.to_string(), pigeonhole::new);
         Registry { constructors }
     }
 }
@@ -162,15 +203,31 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Unknown`] listing the registered names.
+    /// Returns [`Error::NotBuilt`] for a transport this build leaves out,
+    /// naming the feature that builds it, and [`Error::Unknown`] for any
+    /// other name; both list the registered names.
     pub fn lookup(&self, name: &str) -> Result<Constructor, Error> {
-        self.constructors
-            .get(name)
-            .copied()
-            .ok_or_else(|| Error::Unknown {
+        if let Some(c) = self.constructors.get(name) {
+            return Ok(*c);
+        }
+        let valid = self.names().join(", ");
+        match OPTIONAL.iter().find(|(n, _)| *n == name) {
+            Some((_, feature)) => Err(Error::NotBuilt {
                 name: name.to_string(),
-                valid: self.names().join(", "),
-            })
+                feature: (*feature).to_string(),
+                valid,
+            }),
+            None => Err(Error::Unknown {
+                name: name.to_string(),
+                valid,
+            }),
+        }
+    }
+
+    /// Registers `constructor` under `name`, replacing any there; for
+    /// transports a program or a test builds over its own backend.
+    pub fn register(&mut self, name: &str, constructor: Constructor) {
+        self.constructors.insert(name.to_string(), constructor);
     }
 
     /// The registered names, sorted.
@@ -188,15 +245,19 @@ impl std::fmt::Debug for Registry {
     }
 }
 
-/// One connection to a peer: a bare stream, or a QUIC connection with
-/// native streams. `Read` and `Write` are the stream (on QUIC, its control
-/// stream), which the handshake runs on.
+/// One connection to a peer: a bare stream, a QUIC connection with native
+/// streams, or (with the `pigeonhole` feature) a pigeonhole connection, a
+/// bare stream too. `Read` and `Write` are the stream (on QUIC, its
+/// control stream), which the handshake runs on.
 #[derive(Debug)]
 pub enum Conn {
     /// A TCP or unix stream, direct or through a proxy.
     Stream(tcp::Stream),
     /// A QUIC connection.
     Quic(Box<quic::Conn>),
+    /// A connection over a Katzenpost pigeonhole service.
+    #[cfg(feature = "pigeonhole")]
+    Pigeonhole(pigeonhole::Conn),
 }
 
 impl Conn {
@@ -206,6 +267,8 @@ impl Conn {
         match self {
             Conn::Stream(s) => mux::Conn::caps(s),
             Conn::Quic(q) => q.caps(),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.caps(),
         }
     }
 
@@ -216,6 +279,8 @@ impl Conn {
         match self {
             Conn::Stream(_) => &[],
             Conn::Quic(q) => q.binding(),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(_) => &[],
         }
     }
 
@@ -225,6 +290,8 @@ impl Conn {
         match self {
             Conn::Stream(s) => s.remote_addr(),
             Conn::Quic(q) => q.remote_addr(),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.remote_addr(),
         }
     }
 
@@ -241,6 +308,11 @@ impl Conn {
                 q.set_timeout(timeout);
                 Ok(())
             }
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => {
+                p.set_timeout(timeout);
+                Ok(())
+            }
         }
     }
 
@@ -251,6 +323,8 @@ impl Conn {
                 let _ = mux::Conn::shutdown(s);
             }
             Conn::Quic(q) => q.close(),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.close(),
         }
     }
 
@@ -264,6 +338,8 @@ impl Conn {
         match self {
             Conn::Stream(s) => Ok(mux::Mux::Inband(inband::Mux::new(Box::new(s), session)?)),
             Conn::Quic(q) => Ok(mux::Mux::Native(native::Mux::new(q, session)?)),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => Ok(mux::Mux::Inband(inband::Mux::new(Box::new(p), session)?)),
         }
     }
 }
@@ -273,6 +349,8 @@ impl Read for Conn {
         match self {
             Conn::Stream(s) => s.read(buf),
             Conn::Quic(q) => q.read(buf),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.read(buf),
         }
     }
 }
@@ -282,6 +360,8 @@ impl Write for Conn {
         match self {
             Conn::Stream(s) => s.write(buf),
             Conn::Quic(q) => q.write(buf),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.write(buf),
         }
     }
 
@@ -289,6 +369,8 @@ impl Write for Conn {
         match self {
             Conn::Stream(s) => s.flush(),
             Conn::Quic(q) => q.flush(),
+            #[cfg(feature = "pigeonhole")]
+            Conn::Pigeonhole(p) => p.flush(),
         }
     }
 }

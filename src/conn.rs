@@ -300,9 +300,7 @@ pub fn dial(opts: DialOptions<'_>) -> Result<Client, Error> {
         opts.host.transport.as_str()
     };
     let constructor = opts.registry.lookup(name)?;
-    let tr = constructor(&transport::Options {
-        proxy: opts.host.proxy.clone(),
-    })?;
+    let tr = constructor(&opts.host.transport_options())?;
 
     // The host key policy, before anything is sent.
     let known = match opts.known_hosts {

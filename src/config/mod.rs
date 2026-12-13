@@ -173,6 +173,22 @@ pub struct Host {
     /// The SOCKS5 proxy URL of the socks transport.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub proxy: String,
+    /// The kpclientd socket of the pigeonhole transport, whose address is
+    /// `pigeonhole:` and the service ID; a client keeps no state.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub daemon: String,
+}
+
+impl Host {
+    /// The entry's transport settings.
+    #[must_use]
+    pub fn transport_options(&self) -> crate::transport::Options {
+        crate::transport::Options {
+            proxy: self.proxy.clone(),
+            daemon: self.daemon.clone(),
+            ..crate::transport::Options::default()
+        }
+    }
 }
 
 /// `noiseshd.toml`.
@@ -289,10 +305,30 @@ impl Forwarding {
 pub struct Listener {
     /// A transport name; empty is the default.
     pub transport: String,
-    /// `tcp:host:port`, `unix:/path` or, for quic, `host:port`.
+    /// `tcp:host:port`, `unix:/path`, for quic `host:port`, for pigeonhole
+    /// a label naming the service's directory under `state_dir`.
     pub listen: String,
     /// A protocol file, by its name.
     pub protocol: String,
+    /// The kpclientd socket of the pigeonhole transport.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub daemon: String,
+    /// The pigeonhole transport's state directory: the service key and
+    /// database, per label.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub state_dir: String,
+}
+
+impl Listener {
+    /// The entry's transport settings.
+    #[must_use]
+    pub fn transport_options(&self) -> crate::transport::Options {
+        crate::transport::Options {
+            daemon: self.daemon.clone(),
+            state_dir: self.state_dir.clone(),
+            ..crate::transport::Options::default()
+        }
+    }
 }
 
 impl Server {
