@@ -30,6 +30,8 @@ use noisesh::protocol::{Instance, Protocol};
 use noisesh::session::{self, ServerOptions};
 use noisesh::transport::{self, Listener, tcp};
 
+mod pigeonhole;
+
 const NAME: &str = "noiseshd";
 /// The child roles of the four-process server (phase 3).
 const ROLES: [&str; 3] = ["key", "transport", "session"];
@@ -83,6 +85,12 @@ enum Command {
         /// The shell.
         shell: Shell,
     },
+    /// The experimental pigeonhole transport (with the pigeonhole
+    /// feature).
+    Pigeonhole {
+        #[command(subcommand)]
+        command: pigeonhole::PigeonholeCommand,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -122,6 +130,8 @@ enum Error {
     },
     #[error(transparent)]
     Transport(#[from] transport::Error),
+    #[error("{0}")]
+    Pigeonhole(String),
     #[error(transparent)]
     Io(#[from] io::Error),
 }
@@ -138,12 +148,15 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<(), Error> {
-    match cli.command {
+    match &cli.command {
         Some(Command::Completion { shell }) => {
-            clap_complete::generate(shell, &mut Cli::command(), NAME, &mut io::stdout());
+            clap_complete::generate(*shell, &mut Cli::command(), NAME, &mut io::stdout());
             return Ok(());
         }
         Some(Command::Fingerprint) => return print_fingerprint(&cli.config),
+        Some(Command::Pigeonhole { command }) => {
+            return pigeonhole::run(&cli.config, command).map_err(Error::Pigeonhole);
+        }
         None => {}
     }
     if cli.version {
@@ -226,7 +239,7 @@ fn parent(cli: &Cli) -> Result<(), Error> {
         };
         let open = registry
             .lookup(&name)
-            .and_then(|c| c(&transport::Options::default()))
+            .and_then(|c| c(&l.transport_options()))
             .and_then(|t| t.listen(&l.listen));
         let listener: Arc<dyn Listener> = match open {
             Ok(listener) => Arc::from(listener),
@@ -267,6 +280,19 @@ fn parent(cli: &Cli) -> Result<(), Error> {
         )?;
         if let Some(line) = host_line(e, host_key.public_key()) {
             writeln!(err, "host line: {line}")?;
+        }
+        if e.config.transport == transport::NAME_PIGEONHOLE {
+            let label = if e.config.listen.is_empty() {
+                "default"
+            } else {
+                e.config.listen.as_str()
+            };
+            writeln!(
+                err,
+                "pigeonhole listener {label:?} (experimental): clients set address = {:?} in \
+                 their [[host]]",
+                e.addr
+            )?;
         }
     }
     writeln!(
