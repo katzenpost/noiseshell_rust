@@ -9,6 +9,7 @@
 
 use std::io::{Read, Write};
 use std::net::IpAddr;
+use std::os::fd::OwnedFd;
 use std::time::Duration;
 
 use super::tcp::{self, Socket};
@@ -226,6 +227,14 @@ impl Transport for Socks {
     }
 
     fn listen(&self, _address: &str) -> Result<Box<dyn Listener>, Error> {
+        Err(Error::NoListener)
+    }
+
+    fn bind(&self, _address: &str) -> Result<OwnedFd, Error> {
+        Err(Error::NoListener)
+    }
+
+    fn listen_fd(&self, _socket: OwnedFd) -> Result<Box<dyn Listener>, Error> {
         Err(Error::NoListener)
     }
 }

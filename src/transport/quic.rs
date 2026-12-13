@@ -24,6 +24,7 @@
 use std::future::Future;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, ToSocketAddrs};
+use std::os::fd::OwnedFd;
 use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -209,21 +210,10 @@ fn server_config() -> Result<quinn::ServerConfig, Error> {
     Ok(config)
 }
 
-/// An endpoint on a UDP socket of its own whose buffers are raised to
+/// A UDP socket bound to `local` whose buffers are raised to
 /// [`UDP_BUFFER_SIZE`] (or as close as the kernel allows), as quic-go does:
 /// a 1.3 MiB Classic McEliece handshake message overruns default buffers
 /// (42 KiB on FreeBSD) and stalls in retransmissions.
-fn endpoint(server: Option<quinn::ServerConfig>, local: SocketAddr) -> io::Result<Endpoint> {
-    Endpoint::new(
-        quinn::EndpointConfig::default(),
-        server,
-        udp_socket(local)?,
-        Arc::new(quinn::TokioRuntime),
-    )
-}
-
-/// A UDP socket bound to `local` with its buffers raised as quic-go
-/// raises them.
 fn udp_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(local)?;
     for set in [
@@ -236,6 +226,20 @@ fn udp_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
         }
     }
     Ok(socket)
+}
+
+/// An endpoint on a UDP socket bound before, in this process or the
+/// broker (a listener's inherited socket).
+fn endpoint_on(
+    server: Option<quinn::ServerConfig>,
+    socket: std::net::UdpSocket,
+) -> io::Result<Endpoint> {
+    Endpoint::new(
+        quinn::EndpointConfig::default(),
+        server,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
 }
 
 /// A dialing endpoint whose socket is [`Watched`], so a later migration
@@ -390,12 +394,30 @@ impl Transport for Quic {
 
     /// `address` is `host:port`; port 0 picks a free one.
     fn listen(&self, address: &str) -> Result<Box<dyn Listener>, Error> {
+        let socket = self.bind(address)?;
+        self.listen_fd(socket)
+    }
+
+    /// A UDP socket bound to `address`, its buffers raised.
+    fn bind(&self, address: &str) -> Result<OwnedFd, Error> {
+        Ok(udp_socket(resolve(address)?)?.into())
+    }
+
+    /// QUIC on a bound UDP socket, from [`Transport::bind`] in this
+    /// process or another.
+    fn listen_fd(&self, socket: OwnedFd) -> Result<Box<dyn Listener>, Error> {
+        let datagram = rustix::net::sockopt::socket_type(&socket)
+            .is_ok_and(|t| t == rustix::net::SocketType::DGRAM);
+        if !datagram {
+            return Err(Error::Address(
+                "quic: descriptor is not a UDP socket".into(),
+            ));
+        }
         let rt = runtime()?;
-        let local = resolve(address)?;
         let config = server_config()?;
         let endpoint = {
             let _context = rt.enter();
-            endpoint(Some(config), local)?
+            endpoint_on(Some(config), std::net::UdpSocket::from(socket))?
         };
         // Handshakes complete concurrently, as quic-go's do; accept takes
         // the finished ones in order. A failed QUIC handshake is the peer's

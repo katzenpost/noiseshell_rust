@@ -27,6 +27,7 @@ pub mod tcp;
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
+use std::os::fd::{BorrowedFd, OwnedFd};
 use std::time::Duration;
 
 pub use crate::mux::Caps;
@@ -138,12 +139,31 @@ pub trait Transport: Send + Sync {
     /// Returns the transport's or the operating system's error.
     fn dial(&self, address: &str, timeout: Duration) -> Result<Conn, Error>;
 
-    /// Listens on `address`.
+    /// Listens on `address`: [`Transport::bind`] then
+    /// [`Transport::listen_fd`].
     ///
     /// # Errors
     ///
     /// Returns the transport's or the operating system's error.
     fn listen(&self, address: &str) -> Result<Box<dyn Listener>, Error>;
+
+    /// Opens the listening socket for `address` without serving on it, so
+    /// that a privileged process can hand it to an unprivileged one as a
+    /// descriptor (PLAN section 4).
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport's or the operating system's error.
+    fn bind(&self, address: &str) -> Result<OwnedFd, Error>;
+
+    /// Serves on a socket from [`Transport::bind`], bound in this process
+    /// or inherited, and owns it from then on.
+    ///
+    /// # Errors
+    ///
+    /// Returns the transport's or the operating system's error, or
+    /// [`Error::Address`] for a descriptor of the wrong kind.
+    fn listen_fd(&self, socket: OwnedFd) -> Result<Box<dyn Listener>, Error>;
 }
 
 /// A listening transport. `close` from another thread ends a blocked
@@ -163,6 +183,12 @@ pub trait Listener: Send + Sync {
 
     /// Stops listening.
     fn close(&self);
+
+    /// The listening stream socket, for the sandbox to limit its rights;
+    /// none for a connectionless one.
+    fn socket(&self) -> Option<BorrowedFd<'_>> {
+        None
+    }
 }
 
 /// The error a closed listener's `accept` returns.
