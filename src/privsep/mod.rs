@@ -67,6 +67,21 @@ pub const FLAG_HOME: &str = "home";
 pub const FLAG_SHELL: &str = "shell";
 /// A session role's env request allowlist, one name per flag (hidden).
 pub const FLAG_ACCEPT_ENV: &str = "accept-env";
+/// A session role's resolved file mode root (hidden flag).
+pub const FLAG_FILE_ROOT: &str = "file-root";
+/// A session role's `[file] read_only` (hidden flag).
+pub const FLAG_FILE_READ_ONLY: &str = "file-read-only";
+/// A session role's `[file] allow`, one operation per flag (hidden).
+pub const FLAG_FILE_ALLOW: &str = "file-allow";
+/// A session role's `[file] deny`, one operation per flag (hidden).
+pub const FLAG_FILE_DENY: &str = "file-deny";
+/// A session role may serve `direct_tcp` (hidden flag; absent is no).
+pub const FLAG_FORWARD_LOCAL: &str = "forward-local";
+/// A session role may serve `tcpip_forward` (hidden flag).
+pub const FLAG_FORWARD_REMOTE: &str = "forward-remote";
+/// A session role's remote forwards may bind other than loopback
+/// (hidden flag).
+pub const FLAG_FORWARD_GATEWAY: &str = "forward-gateway-ports";
 
 /// The key role's endowment: its log ...
 pub const FD_KEY_LOG: usize = 0;

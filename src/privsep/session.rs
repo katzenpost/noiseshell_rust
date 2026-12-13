@@ -2,19 +2,27 @@
 //! `privsep/sessionrole.go` and `session.go`: one per connection, running
 //! as the user. It receives the cipher material and the relay from the
 //! transport over its socketpair, rebuilds the multiplexer and runs the
-//! session channels. It is not sandboxed: it runs the user's own
+//! connection's channels: sessions, file mode and port forwarding, all
+//! with the user's authority. It is not sandboxed: it runs the user's own
 //! programs. [`Session::run`] is also what `noiseshd --no-privsep` runs
 //! for each connection.
 
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use super::relay::{Framed, PlainRelay};
-use super::{Error, FD_SESSION_LOG, FD_SESSION_PAIR, ROLE_SESSION, RoleLog, proto};
+use super::{
+    Error, FD_SESSION_LOG, FD_SESSION_PAIR, FLAG_ACCEPT_ENV, FLAG_FILE_ALLOW, FLAG_FILE_DENY,
+    FLAG_FILE_READ_ONLY, FLAG_FILE_ROOT, FLAG_FORWARD_GATEWAY, FLAG_FORWARD_LOCAL,
+    FLAG_FORWARD_REMOTE, FLAG_HOME, FLAG_SHELL, FLAG_USER, ROLE_SESSION, RoleLog, proto,
+};
 use crate::cancel::Cancel;
 use crate::channel::{self, Registry};
+use crate::filemode;
+use crate::forward;
 use crate::log::Logger;
 use crate::mux::{self, Caps, Mux, inband, native};
 use crate::noise;
@@ -36,23 +44,53 @@ pub struct SessionParams {
     pub shell: String,
     /// The env request allowlist.
     pub accept_env: Vec<String>,
+    /// The resolved file mode root (`[file] root` for this account); empty
+    /// refuses file channels.
+    pub file_root: String,
+    /// The rest of the `[file]` table.
+    pub file: filemode::Policy,
+    /// The `[forwarding]` table with its defaults filled in.
+    pub forwarding: forward::Policy,
 }
 
 impl SessionParams {
-    /// The parameters as the session role's command line.
+    /// The parameters as the session role's command line, as Go's broker
+    /// writes it.
     #[must_use]
     pub fn args(&self) -> Vec<String> {
+        let flag = |name: &str| format!("--{name}");
         let mut a = vec![
-            format!("--{}", super::FLAG_USER),
+            flag(FLAG_USER),
             self.user.clone(),
-            format!("--{}", super::FLAG_HOME),
+            flag(FLAG_HOME),
             self.home.clone(),
         ];
         if !self.shell.is_empty() {
-            a.extend([format!("--{}", super::FLAG_SHELL), self.shell.clone()]);
+            a.extend([flag(FLAG_SHELL), self.shell.clone()]);
         }
         for e in &self.accept_env {
-            a.extend([format!("--{}", super::FLAG_ACCEPT_ENV), e.clone()]);
+            a.extend([flag(FLAG_ACCEPT_ENV), e.clone()]);
+        }
+        if !self.file_root.is_empty() {
+            a.extend([flag(FLAG_FILE_ROOT), self.file_root.clone()]);
+        }
+        if self.file.read_only {
+            a.push(flag(FLAG_FILE_READ_ONLY));
+        }
+        for op in &self.file.allow {
+            a.extend([flag(FLAG_FILE_ALLOW), op.clone()]);
+        }
+        for op in &self.file.deny {
+            a.extend([flag(FLAG_FILE_DENY), op.clone()]);
+        }
+        if self.forwarding.allow_local {
+            a.push(flag(FLAG_FORWARD_LOCAL));
+        }
+        if self.forwarding.allow_remote {
+            a.push(flag(FLAG_FORWARD_REMOTE));
+        }
+        if self.forwarding.gateway_ports {
+            a.push(flag(FLAG_FORWARD_GATEWAY));
         }
         a
     }
@@ -107,6 +145,9 @@ pub fn run(
             accept_env: Arc::new(move |name| accept_env.iter().any(|n| n == name)),
             log: log.clone(),
         },
+        file_root: PathBuf::from(&params.file_root),
+        file_policy: params.file.clone(),
+        forwarding: params.forwarding,
         log,
     };
     if let Err(e) = s.run(mux, cancel) {
@@ -121,13 +162,21 @@ pub fn run(
 pub struct Session {
     /// How sessions run.
     pub options: ServerOptions,
+    /// The resolved file mode root, opened as the user per file channel;
+    /// empty refuses file channels.
+    pub file_root: PathBuf,
+    /// The rest of the `[file]` table.
+    pub file_policy: filemode::Policy,
+    /// The `[forwarding]` table.
+    pub forwarding: forward::Policy,
     /// Debug lines.
     pub log: Logger,
 }
 
 impl Session {
-    /// Serves channel opens until the connection ends or `cancel` fires,
-    /// then waits for the sessions it started.
+    /// Serves channel opens (session, file, direct_tcp) and the global
+    /// forwarding requests until the connection ends or `cancel` fires,
+    /// then waits for what it started.
     ///
     /// # Errors
     ///
@@ -139,12 +188,12 @@ impl Session {
             cancel.on_cancel(move || mux.close())
         };
         let mut registry = Registry::default();
-        let sessions = Arc::new(Mutex::new(Vec::new()));
+        let threads = Arc::new(Mutex::new(Vec::new()));
         {
             let options = self.options.clone();
             let log = self.log.clone();
             let cancel = cancel.clone();
-            let sessions = Arc::clone(&sessions);
+            let threads = Arc::clone(&threads);
             registry.register(
                 channel::TYPE_SESSION,
                 Box::new(move |incoming| {
@@ -156,13 +205,46 @@ impl Session {
                             log.debug("session ended", &[("err", &e)]);
                         }
                     });
-                    if let Ok(mut s) = sessions.lock() {
-                        s.push(handle);
+                    if let Ok(mut t) = threads.lock() {
+                        t.push(handle);
                     }
                     Ok(())
                 }),
             );
         }
+        {
+            let (root, policy, log) = (
+                self.file_root.clone(),
+                self.file_policy.clone(),
+                self.log.clone(),
+            );
+            let threads = Arc::clone(&threads);
+            registry.register(
+                channel::TYPE_FILE,
+                Box::new(move |incoming| {
+                    let handle = filemode::accept_channel(incoming, &root, &policy, &log)?;
+                    if let (Some(handle), Ok(mut t)) = (handle, threads.lock()) {
+                        t.push(handle);
+                    }
+                    Ok(())
+                }),
+            );
+        }
+        // Port forwarding runs here, as the user: direct_tcp opens connect
+        // outward with the user's authority, tcpip_forward listens on the
+        // user's behalf (PLAN 3.3, phase 4b).
+        let forwards = Arc::new(forward::Server::new(self.forwarding, self.log.clone()));
+        {
+            let forwards = Arc::clone(&forwards);
+            registry.register(
+                channel::TYPE_DIRECT_TCP,
+                Box::new(move |incoming| Ok(forwards.open_direct(incoming)?)),
+            );
+        }
+        let globals = {
+            let (forwards, mux, cancel) = (Arc::clone(&forwards), Arc::clone(&mux), cancel.clone());
+            thread::spawn(move || forwards.serve_globals(&mux, &cancel))
+        };
         let ended = loop {
             match mux.accept(ACCEPT_POLL) {
                 Ok(incoming) => {
@@ -176,17 +258,50 @@ impl Session {
                 Err(e) => break e,
             }
         };
-        let handles: Vec<_> = sessions
+        let handles: Vec<_> = threads
             .lock()
-            .map(|mut s| s.drain(..).collect())
+            .map(|mut t| t.drain(..).collect())
             .unwrap_or_default();
         for h in handles {
             let _ = h.join();
         }
+        let _ = globals.join();
         mux.close();
         if ended == mux::Error::Closed || cancel.is_cancelled() {
             return Ok(());
         }
         Err(ended)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_are_go_s_command_line() {
+        let p = SessionParams {
+            user: "d".into(),
+            home: "/home/d".into(),
+            shell: "/bin/sh".into(),
+            accept_env: vec!["GIT_PROTOCOL".into()],
+            file_root: "/home/d/pub".into(),
+            file: filemode::Policy {
+                read_only: true,
+                allow: vec!["stat".into()],
+                deny: vec!["remove".into()],
+            },
+            forwarding: forward::Policy {
+                allow_local: true,
+                allow_remote: false,
+                gateway_ports: true,
+            },
+        };
+        assert_eq!(
+            p.args().join(" "),
+            "--user d --home /home/d --shell /bin/sh --accept-env GIT_PROTOCOL \
+             --file-root /home/d/pub --file-read-only --file-allow stat --file-deny remove \
+             --forward-local --forward-gateway-ports"
+        );
     }
 }

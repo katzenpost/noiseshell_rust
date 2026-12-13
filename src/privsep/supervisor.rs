@@ -444,9 +444,20 @@ impl Supervisor {
         name: &str,
         accounts: &Accounts,
     ) -> Result<(SessionParams, Option<Credential>), Error> {
+        let (allow_local, allow_remote, gateway_ports) = self.cfg.forwarding.resolved();
         let mut params = SessionParams {
             user: name.to_string(),
             accept_env: self.cfg.accept_env.clone().unwrap_or_default(),
+            file: crate::filemode::Policy {
+                read_only: self.cfg.file.read_only,
+                allow: self.cfg.file.allow.clone(),
+                deny: self.cfg.file.deny.clone(),
+            },
+            forwarding: crate::forward::Policy {
+                allow_local,
+                allow_remote,
+                gateway_ports,
+            },
             ..SessionParams::default()
         };
         match accounts {
@@ -458,12 +469,14 @@ impl Supervisor {
                     ))));
                 }
                 params.home = user.home.clone();
+                params.file_root = file_root(&self.cfg, &user.home);
                 params.shell = std::env::var("SHELL").unwrap_or_default();
                 Ok((params, None))
             }
             Accounts::Root(authorizer) => {
                 let account = authorizer.user(name)?;
                 params.home = account.home.clone();
+                params.file_root = file_root(&self.cfg, &account.home);
                 // The session falls back to /bin/sh, as Go's does: os/user
                 // has no login shell.
                 let credential = Credential {
@@ -623,4 +636,9 @@ fn bound_addr(transport_name: &str, socket: BorrowedFd<'_>, listen: &str) -> Res
         return Ok(inet.to_string());
     }
     Ok(format!("{}{inet}", tcp::SCHEME_TCP))
+}
+
+/// An account's `[file]` root, resolved against its home directory.
+fn file_root(cfg: &config::Server, home: &str) -> String {
+    cfg.file.root_for(home).to_string_lossy().into_owned()
 }

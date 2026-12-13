@@ -739,3 +739,60 @@ pub mod linux {
         Ok(())
     }
 }
+
+/// Marks every descriptor above standard error close-on-exec. A daemon
+/// calls it first thing: a descriptor it inherited without close-on-exec
+/// (its own parent's leak) would otherwise reach every process it starts,
+/// a sandboxed role among them, which could then open files through a
+/// leaked directory. `close_range` with `CLOSE_RANGE_CLOEXEC` where the
+/// kernel has it (FreeBSD 13.1, Linux 5.11), else each descriptor up to
+/// the open-files limit in turn.
+pub fn cloexec_inherited() {
+    if cloexec_range() {
+        return;
+    }
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the struct, which is valid.
+    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limit) } == 0 {
+        i32::try_from(limit.rlim_cur).unwrap_or(i32::MAX)
+    } else {
+        1024
+    };
+    for fd in 3..max {
+        // SAFETY: fcntl on a descriptor number has no memory effects; a
+        // number that is not open fails with EBADF and is skipped.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 && flags & libc::FD_CLOEXEC == 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "freebsd")]
+fn cloexec_range() -> bool {
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+    // descriptors; no memory effects.
+    unsafe { libc::close_range(3, u32::MAX, libc::CLOSE_RANGE_CLOEXEC as libc::c_int) == 0 }
+}
+
+#[cfg(target_os = "linux")]
+fn cloexec_range() -> bool {
+    let (first, last, flags): (libc::c_ulong, libc::c_ulong, libc::c_ulong) = (
+        3,
+        libc::c_ulong::from(u32::MAX),
+        libc::c_ulong::from(libc::CLOSE_RANGE_CLOEXEC),
+    );
+    // SAFETY: close_range with CLOSE_RANGE_CLOEXEC only sets a flag on
+    // descriptors; no memory effects.
+    unsafe { libc::syscall(libc::SYS_close_range, first, last, flags) == 0 }
+}
+
+#[cfg(not(any(target_os = "freebsd", target_os = "linux")))]
+fn cloexec_range() -> bool {
+    false
+}

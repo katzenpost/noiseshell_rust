@@ -66,7 +66,10 @@ fn restrict_blocks_file_open() {
         if st.mode == Mode::Full {
             assert!(!opened, "open succeeded in a Landlock domain");
         } else {
-            assert_eq!((st.mode, st.partial.as_str()), (Mode::Partial, "no-landlock"));
+            assert_eq!(
+                (st.mode, st.partial.as_str()),
+                (Mode::Partial, "no-landlock")
+            );
         }
         // RLIMIT_FSIZE=0 still lets the kept socket write.
     } else {
