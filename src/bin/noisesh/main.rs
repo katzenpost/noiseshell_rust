@@ -115,6 +115,7 @@ fn client(args: &[String]) -> Result<i32, String> {
         command: inv.command.clone(),
         env: send_env(&inv),
         pty: pty.clone(),
+        predict: String::new(),
     };
 
     // Thin client: a master already holds the connection. Forwards need

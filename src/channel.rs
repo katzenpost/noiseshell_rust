@@ -121,6 +121,10 @@ pub struct Pty {
     pub y_pixels: u32,
     /// Terminal modes, opcode to value; empty is left out.
     pub modes: BTreeMap<u8, u32>,
+    /// Asks for `echo_ack` markers in the output (phase 5b, for
+    /// predictive local echo); the server sends none otherwise. False is
+    /// left out.
+    pub echo_ack: bool,
 }
 
 /// Sets one environment variable for the session.
@@ -231,6 +235,9 @@ impl Body {
                         .collect();
                     fields.push((5, Value::Map(modes)));
                 }
+                if p.echo_ack {
+                    fields.push((6, Value::Bool(true)));
+                }
             }
             Body::Env(e) => {
                 fields.push((0, text(&e.name)));
@@ -290,7 +297,7 @@ fn key_count(kind: &str) -> Option<u64> {
         REQUEST_ENV => 2,
         REQUEST_EXIT_SIGNAL => 3,
         REQUEST_WINCH => 4,
-        REQUEST_PTY => 6,
+        REQUEST_PTY => 7,
         _ => return None,
     };
     Some(count)
@@ -311,6 +318,7 @@ fn decode_body(kind: &str, key_count: u64, params: &[u8]) -> Result<Body, cbor::
             x_pixels: f.u32(3)?,
             y_pixels: f.u32(4)?,
             modes: decode_modes(f.take(5))?,
+            echo_ack: f.bool(6)?,
         }),
         REQUEST_ENV => Body::Env(Env {
             name: f.text(0)?,
