@@ -151,7 +151,9 @@ fn the_session_leaks_no_descriptors() {
     let Some(f) = privsep("tcp", CLASSICAL) else {
         return;
     };
-    let probe = r#"for fd in 3 4 5 6 7 8 9 10 11 12; do (eval ": >&$fd") 2>/dev/null && echo "open $fd"; done; echo end"#;
+    // 3 to 9, as Go probes: bash (macOS /bin/sh) saves a redirected
+    // descriptor at 10 and up.
+    let probe = r#"for fd in 3 4 5 6 7 8 9; do (eval ": >&$fd") 2>/dev/null && echo "open $fd"; done; echo end"#;
     let r = f.noisesh(None, &["-o", "ControlMaster=no", &f.dest(), probe]);
     assert_eq!(r.code, 0, "{}", r.err());
     assert_eq!(

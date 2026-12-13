@@ -125,7 +125,7 @@ func TestRustPrivsepVectors(t *testing.T) {
 		{"handoff_tcp", Handoff{Material: noise.Material{Instance: pq, Initiator: true, HandshakeHash: rustBytes(0x70, 64), PeerStatic: rustBytes(0, 1216), K1: rustBytes(1, 32), K2: rustBytes(0x21, 32)}, RTTHint: int64(10 * time.Millisecond)}},
 	}
 	for _, h := range handoffs {
-		w, r, err := os.Pipe()
+		r, w, err := os.Pipe()
 		if err != nil {
 			t.Fatal(err)
 		}
