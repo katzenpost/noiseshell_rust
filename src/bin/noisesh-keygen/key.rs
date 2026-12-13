@@ -1,11 +1,13 @@
 //! `noisesh-keygen key`: new, pub, passwd and fingerprint.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use noisesh::config;
-use noisesh::keyfile::{self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind};
+use noisesh::keyfile::{
+    self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind, MAX_PEM_SIZE,
+};
 
 use crate::cli::{KdfArgs, KeyNewArgs, KeyPasswdArgs, NewPassphraseArgs, PassphraseArgs};
 use crate::passphrase::Source;
@@ -55,7 +57,17 @@ pub fn public(path: &Path, out: &mut impl Write) -> Result<(), Error> {
 
 /// `key fingerprint`: of a private key file, or else of a public one.
 pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
-    let bytes = fs::read(path).map_err(|e| file_error(path, e))?;
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| file.take(MAX_PEM_SIZE + 1).read_to_end(&mut bytes))
+        .map_err(|e| file_error(path, e))?;
+    if bytes.len() as u64 > MAX_PEM_SIZE {
+        return Err(keyfile::Error::Format(format!(
+            "{} exceeds {MAX_PEM_SIZE} bytes",
+            path.display()
+        ))
+        .into());
+    }
     if let Ok(file) = keyfile::File::from_pem(&bytes) {
         let header = &file.header;
         let mut line = format!("{} {}", header.fingerprint(), header.scheme);

@@ -325,6 +325,20 @@ fn key_new_rejects_bad_arguments() {
     }
 }
 
+/// `key fingerprint` reads no more of a file than `keyfile::load` would.
+#[test]
+fn fingerprint_refuses_an_oversized_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let big = dir.path().join("big");
+    fs::File::create(&big)
+        .unwrap()
+        .set_len(keyfile::MAX_PEM_SIZE + 1)
+        .unwrap();
+    let stderr = fail(&["key", "fingerprint", path(&big)]);
+    let expected = format!("exceeds {} bytes", keyfile::MAX_PEM_SIZE);
+    assert!(stderr.contains(&expected), "{stderr}");
+}
+
 #[test]
 fn fingerprint_of_an_ambiguous_public_key() {
     let dir = tempfile::tempdir().unwrap();
