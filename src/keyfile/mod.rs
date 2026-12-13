@@ -14,7 +14,8 @@ use std::sync::Arc;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
 use blake2::{Blake2b256, Digest};
-use hpqc::{SecretBytes, kem, nike};
+use hpqc::{kem, nike};
+use secrecy::SecretSlice;
 use zeroize::Zeroizing;
 
 use crate::{random, schemes};
@@ -112,8 +113,9 @@ impl KeyKind {
     }
 }
 
-/// A decrypted key pair.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A decrypted key pair. The private part is wiped on drop and left out of
+/// `Debug`.
+#[derive(Debug, Clone)]
 pub struct Key {
     /// NIKE or KEM.
     pub kind: KeyKind,
@@ -122,7 +124,7 @@ pub struct Key {
     /// The public key bytes.
     pub public: Vec<u8>,
     /// The raw NIKE private key or the KEM seed.
-    pub private: SecretBytes,
+    pub private: SecretSlice<u8>,
     /// A free-form comment, such as `user@host`.
     pub comment: String,
 }
@@ -192,7 +194,8 @@ impl Key {
             kind,
             scheme: name,
             public,
-            private: Zeroizing::new(private.to_vec()),
+            // to_vec allocates exactly, so boxing it does not copy.
+            private: SecretSlice::from(private.to_vec()),
             comment: String::new(),
         })
     }

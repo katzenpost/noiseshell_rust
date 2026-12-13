@@ -3,6 +3,7 @@
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use secrecy::{ExposeSecret, ExposeSecretMut, SecretBox};
 use zeroize::Zeroizing;
 
 use super::{
@@ -91,7 +92,7 @@ impl Key {
     ) -> Result<File, Error> {
         let kdf = kdf.with_defaults();
         check_kdf(kdf)?;
-        let canonical = Key::from_private(self.kind, &self.scheme, &self.private)?;
+        let canonical = Key::from_private(self.kind, &self.scheme, self.private.expose_secret())?;
         let header = Header {
             v: FORMAT_VERSION,
             kind: canonical.kind,
@@ -110,7 +111,7 @@ impl Key {
         };
         let cipher = header.cipher(passphrase)?;
         let payload = Payload {
-            msg: &self.private,
+            msg: self.private.expose_secret(),
             aad: &header.associated_data(),
         };
         let ciphertext = cipher
@@ -268,7 +269,7 @@ impl Header {
 
     fn cipher(&self, passphrase: &[u8]) -> Result<XChaCha20Poly1305, Error> {
         let key = derive_key(passphrase, &self.kdf)?;
-        XChaCha20Poly1305::new_from_slice(&key[..])
+        XChaCha20Poly1305::new_from_slice(key.expose_secret())
             .map_err(|_| Error::Format("key size".to_string()))
     }
 }
@@ -307,16 +308,36 @@ fn check_kdf(p: KdfParams) -> Result<(), Error> {
     Ok(())
 }
 
-fn derive_key(passphrase: &[u8], kdf: &Kdf) -> Result<Zeroizing<[u8; KEY_SIZE]>, Error> {
+fn derive_key(passphrase: &[u8], kdf: &Kdf) -> Result<SecretBox<[u8; KEY_SIZE]>, Error> {
     let params = Params::new(kdf.m_kib, kdf.t, kdf.p, Some(KEY_SIZE))
         .map_err(|e| Error::Format(format!("argon2id: {e}")))?;
-    let mut key = Zeroizing::new([0; KEY_SIZE]);
+    let mut key = SecretBox::new(Box::new([0; KEY_SIZE]));
     Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
-        .hash_password_into(passphrase, &kdf.salt, &mut key[..])
+        .hash_password_into(passphrase, &kdf.salt, key.expose_secret_mut())
         .map_err(|e| Error::Format(format!("argon2id: {e}")))?;
     Ok(key)
 }
 
 fn cbor_format(e: cbor::Error) -> Error {
     Error::Format(e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::assert_wiped_on_drop;
+
+    #[test]
+    fn the_passphrase_key_and_its_cipher_are_wiped_on_drop() {
+        let kdf = Kdf {
+            name: KDF_NAME.to_string(),
+            salt: vec![0; SALT_SIZE],
+            t: 1,
+            m_kib: 8,
+            p: 1,
+        };
+        let key = derive_key(b"passphrase", &kdf).unwrap();
+        assert_wiped_on_drop(&key);
+        assert_wiped_on_drop(&XChaCha20Poly1305::new_from_slice(key.expose_secret()).unwrap());
+    }
 }

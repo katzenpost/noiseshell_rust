@@ -37,3 +37,9 @@ pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
+
+/// Compiles only if `T` wipes itself on drop: the tests pass each field
+/// that holds a secret, so a field changed to a plain buffer fails to
+/// build.
+#[cfg(test)]
+pub(crate) fn assert_wiped_on_drop<T: zeroize::ZeroizeOnDrop + ?Sized>(_: &T) {}

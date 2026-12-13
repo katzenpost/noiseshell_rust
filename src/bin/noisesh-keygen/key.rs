@@ -8,6 +8,7 @@ use noisesh::config;
 use noisesh::keyfile::{
     self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind, MAX_PEM_SIZE,
 };
+use secrecy::ExposeSecret;
 
 use crate::cli::{KdfArgs, KeyNewArgs, KeyPasswdArgs, NewPassphraseArgs, PassphraseArgs};
 use crate::passphrase::Source;
@@ -39,7 +40,7 @@ pub fn new(args: &KeyNewArgs, out: &mut impl Write) -> Result<(), Error> {
     public_path.push(keyfile::PUBLIC_SUFFIX);
     refuse_existing(&[&path, Path::new(&public_path)])?;
     let passphrase = current_passphrase(&args.passphrase).read(true, PROMPT)?;
-    let file = key.encrypt(&passphrase, kdf_params(&args.kdf))?;
+    let file = key.encrypt(passphrase.expose_secret(), kdf_params(&args.kdf))?;
     keyfile::save(&path, &file)?;
     let public_path = keyfile::save_public(&path, &file.header)?;
     writeln!(
@@ -104,9 +105,9 @@ pub fn passwd(args: &KeyPasswdArgs, out: &mut impl Write) -> Result<(), Error> {
     let path = &args.keyfile;
     let file = keyfile::load(path)?;
     let old = current_passphrase(&args.passphrase).read(false, PROMPT_OLD)?;
-    let key = file.decrypt(&old)?;
+    let key = file.decrypt(old.expose_secret())?;
     let new = new_passphrase(&args.new_passphrase).read(true, PROMPT_NEW)?;
-    let changed = key.encrypt(&new, kdf_params(&args.kdf))?;
+    let changed = key.encrypt(new.expose_secret(), kdf_params(&args.kdf))?;
 
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
