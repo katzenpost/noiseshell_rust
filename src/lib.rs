@@ -10,8 +10,9 @@
 //! - [`protocol`]: the `[protocol]` TOML table and its canonical Noise
 //!   protocol string.
 //! - [`keyfile`]: passphrase-protected private key files and fingerprints.
-//! - [`agent`]: the static key behind a small trait, so that a key agent can
-//!   hold it.
+//! - [`agent`]: the static key behind a small trait, and noisesh-agent's
+//!   protocol, identity store, server and client, over [`unixsock`] and
+//!   [`sys`].
 //! - [`noise`]: the XX and pqXX handshakes, transport cipher states and
 //!   per-stream keys.
 //! - [`frame`] and [`channel`]: the CBOR frames and channel request bodies.
@@ -37,3 +38,5 @@ pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
+pub mod sys;
+pub mod unixsock;
