@@ -30,7 +30,8 @@
 //!   request and emits replies, and [`serve`], the loop that drives it over
 //!   a [`Transport`].
 //! - [`Client`]: drives one channel; requests are pipelined and replies
-//!   matched by id.
+//!   matched by id. [`Client::get`], [`Client::put`], [`Client::get_tree`],
+//!   [`Client::put_tree`] and [`Client::remove_tree`] are the transfers.
 //!
 //! Waiting calls take a [`Cancel`], this crate's stand-in for Go's
 //! `context.Context`.
@@ -39,8 +40,10 @@ mod attrs;
 mod cancel;
 mod client;
 mod error;
+mod local;
 mod server;
 mod sys;
+mod transfer;
 mod transport;
 pub mod wire;
 
@@ -50,6 +53,7 @@ pub use cancel::Cancel;
 pub use client::{Client, Pending, split_path};
 pub use error::{Error, code_name};
 pub use server::{Options, Server, serve};
+pub use transfer::Progress;
 pub use transport::Transport;
 
 /// A client-visible handle id. [`ROOT_HANDLE`] is the permitted root
