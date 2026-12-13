@@ -13,13 +13,25 @@ use noisesh::transport::{self, Conn, Options, Registry, quic, socks, tcp};
 
 const WAIT: Duration = Duration::from_secs(10);
 
+/// Dials `address`; on failure closes `listener` first, so a scoped thread
+/// blocked in its accept ends and the test fails instead of hanging.
+fn dial(tr: &dyn transport::Transport, address: &str, listener: &dyn transport::Listener) -> Conn {
+    match tr.dial(address, WAIT) {
+        Ok(conn) => conn,
+        Err(e) => {
+            listener.close();
+            panic!("dial {address}: {e}");
+        }
+    }
+}
+
 fn round_trip(listen: &str) {
     let tr = tcp::new(&Options::default()).unwrap();
     let listener = tr.listen(listen).unwrap();
     let addr = listener.addr();
     thread::scope(|s| {
         let server = s.spawn(|| listener.accept().unwrap());
-        let mut client = tr.dial(&addr, WAIT).unwrap();
+        let mut client = dial(tr.as_ref(), &addr, listener.as_ref());
         let mut server = server.join().unwrap();
         assert!(client.binding().is_empty() && server.binding().is_empty());
         assert_eq!(client.caps().rtt_hint, tcp::RTT_HINT);
@@ -125,7 +137,7 @@ fn socks_dials_through_the_proxy_by_host_name() {
     thread::scope(|s| {
         s.spawn(|| serve_echo(listener.as_ref()));
         let destination = format!("localhost:{port}");
-        let mut conn = tr.dial(&destination, WAIT).unwrap();
+        let mut conn = dial(tr.as_ref(), &destination, listener.as_ref());
         assert_eq!(conn.caps().rtt_hint, socks::RTT_HINT);
         assert!(conn.binding().is_empty());
         echo_through(&mut conn);
@@ -145,7 +157,7 @@ fn socks_with_username_and_password() {
     let tr = socks::new(&Options { proxy: url }).unwrap();
     thread::scope(|s| {
         s.spawn(|| serve_echo(listener.as_ref()));
-        echo_through(&mut tr.dial(&addr, WAIT).unwrap());
+        echo_through(&mut dial(tr.as_ref(), &addr, listener.as_ref()));
     });
     let wrong = format!("socks5://u%20ser:nope@{}", proxy.addr());
     let tr = socks::new(&Options { proxy: wrong }).unwrap();
@@ -220,9 +232,24 @@ fn quic_pair() -> (Conn, Conn) {
     let addr = listener.addr();
     thread::scope(|s| {
         let server = s.spawn(|| listener.accept().unwrap());
-        let client = tr.dial(&addr, WAIT).unwrap();
+        let client = dial(tr.as_ref(), &addr, listener);
         (client, server.join().unwrap())
     })
+}
+
+/// A host name resolves as Go resolves it for quic-go: IPv4 first, so a
+/// listener on 127.0.0.1 is reached even where `localhost` is ::1 first.
+#[test]
+fn quic_dials_localhost_over_ipv4() {
+    let tr = quic::new(&Options::default()).unwrap();
+    let listener = tr.listen("127.0.0.1:0").unwrap();
+    let addr = listener.addr();
+    let port = addr.rsplit(':').next().unwrap();
+    thread::scope(|s| {
+        let server = s.spawn(|| listener.accept().unwrap());
+        let _client = dial(tr.as_ref(), &format!("localhost:{port}"), listener.as_ref());
+        let _server = server.join().unwrap();
+    });
 }
 
 fn quic_parts(conn: Conn) -> Box<quic::Conn> {
@@ -309,7 +336,7 @@ fn quic_timeout_before_the_control_stream() {
     let addr = listener.addr();
     thread::scope(|s| {
         let server = s.spawn(|| listener.accept().unwrap());
-        let _client = tr.dial(&addr, WAIT).unwrap();
+        let _client = dial(tr.as_ref(), &addr, listener.as_ref());
         let mut server = server.join().unwrap();
         // The client never opens the control stream.
         server

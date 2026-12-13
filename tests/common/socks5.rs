@@ -117,11 +117,14 @@ fn handle(
     client.read_exact(&mut port)?;
     let destination = format!("{host}:{}", u16::from_be_bytes(port));
     seen.lock().unwrap().push(destination.clone());
-    let resolved = destination
+    // Every address the name resolves to, in order, as Go's net.Dial:
+    // "localhost" is often ::1 first and the target may be on 127.0.0.1.
+    let target = destination
         .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.next());
-    let Some(target) = resolved.and_then(|a| TcpStream::connect(a).ok()) else {
+        .into_iter()
+        .flatten()
+        .find_map(|a| TcpStream::connect(a).ok());
+    let Some(target) = target else {
         client.write_all(&reply(5))?;
         return Ok(());
     };

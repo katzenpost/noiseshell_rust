@@ -232,10 +232,18 @@ fn endpoint(server: Option<quinn::ServerConfig>, local: SocketAddr) -> io::Resul
     )
 }
 
+/// One address for `address`, as Go's `net.ResolveUDPAddr` picks it: the
+/// first IPv6 one for a bracketed literal, otherwise the first IPv4 one,
+/// and the first of any kind if none is of that kind; so `localhost` is
+/// 127.0.0.1 even where it resolves to ::1 first.
 fn resolve(address: &str) -> Result<SocketAddr, Error> {
-    address
-        .to_socket_addrs()?
-        .next()
+    let want6 = address.contains('[');
+    let addrs: Vec<SocketAddr> = address.to_socket_addrs()?.collect();
+    addrs
+        .iter()
+        .find(|a| a.is_ipv6() == want6)
+        .or_else(|| addrs.first())
+        .copied()
         .ok_or_else(|| Error::Address(format!("quic: {address}: no addresses")))
 }
 
