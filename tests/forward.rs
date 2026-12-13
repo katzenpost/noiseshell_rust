@@ -266,6 +266,7 @@ fn dynamic_forward(f: Factory) {
     // fails its dial, a working one connects.
     let tr = transport::socks::new(&Options {
         proxy: format!("socks5://{proxy}"),
+        ..Options::default()
     })
     .unwrap();
     tr.dial(&dial_addr(&host, port), WAIT).unwrap();

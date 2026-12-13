@@ -385,3 +385,5 @@ macro_rules! sessions {
 
 sessions!(inband, common::inband_pair);
 sessions!(native, common::native_pair);
+#[cfg(feature = "pigeonhole")]
+sessions!(pigeonhole, common::pigeonhole::pigeonhole_pair);
