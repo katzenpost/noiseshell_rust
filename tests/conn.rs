@@ -331,6 +331,45 @@ fn client_and_server_files() {
             .env_accepted("GIT_PROTOCOL")
     );
 
+    // [file] and [forwarding]: defaults, the root forms, and refusals.
+    let listener = "[[listener]]\nlisten = \"127.0.0.1:1\"\nprotocol = \"p\"\n";
+    std::fs::write(&server, listener).unwrap();
+    let s = config::load_server(&server).unwrap();
+    assert_eq!(s.file.root, config::DEFAULT_FILE_ROOT);
+    assert_eq!(s.file.root_for("/home/u"), std::path::Path::new("/home/u"));
+    assert_eq!(s.forwarding.resolved(), (true, true, false));
+    std::fs::write(
+        &server,
+        format!(
+            "{listener}[file]\nroot = \"~/pub\"\nread_only = true\ndeny = [\"tree\"]\n\
+             [forwarding]\nallow_local = false\ngateway_ports = true\n"
+        ),
+    )
+    .unwrap();
+    let s = config::load_server(&server).unwrap();
+    assert_eq!(
+        s.file.root_for("/home/u"),
+        std::path::Path::new("/home/u/pub")
+    );
+    assert!(s.file.read_only && s.file.deny == ["tree"]);
+    assert_eq!(s.forwarding.resolved(), (false, true, true));
+    for bad in [
+        "[file]\nroot = \"relative\"\n",
+        "[file]\nbogus = 1\n",
+        "[forwarding]\nallow = true\n",
+    ] {
+        std::fs::write(&server, format!("{listener}{bad}")).unwrap();
+        assert!(config::load_server(&server).is_err(), "{bad}");
+    }
+    std::fs::write(&server, format!("{listener}[file]\nroot = \"/srv\"\n")).unwrap();
+    assert_eq!(
+        config::load_server(&server)
+            .unwrap()
+            .file
+            .root_for("/home/u"),
+        std::path::Path::new("/srv")
+    );
+
     let protocols = dir.path().join("protocols");
     std::fs::create_dir(&protocols).unwrap();
     std::fs::write(

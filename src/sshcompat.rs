@@ -71,6 +71,12 @@ pub struct Invocation {
     pub print_config: bool,
     /// `-W host:port`.
     pub stdio_forward: String,
+    /// `-L`, in order.
+    pub local_forwards: Vec<String>,
+    /// `-R`, in order.
+    pub remote_forwards: Vec<String>,
+    /// `-D`, in order.
+    pub dynamic_forwards: Vec<String>,
     /// `-J`.
     pub jump_hosts: String,
     /// `-s`: the command names a subsystem.
@@ -203,6 +209,9 @@ impl Invocation {
             'v' => self.verbose = (self.verbose + 1).min(MAX_VERBOSE),
             'G' => self.print_config = true,
             'W' => self.stdio_forward = value.to_string(),
+            'L' => self.local_forwards.push(value.to_string()),
+            'R' => self.remote_forwards.push(value.to_string()),
+            'D' => self.dynamic_forwards.push(value.to_string()),
             'J' => self.jump_hosts = value.to_string(),
             's' => self.subsystem = true,
             'N' => self.no_command = true,
@@ -296,6 +305,15 @@ impl Invocation {
         }
         for v in self.option_values(OPTION_SEND_ENV) {
             writeln!(w, "sendenv {v}")?;
+        }
+        for (key, values) in [
+            ("localforward", &self.local_forwards),
+            ("remoteforward", &self.remote_forwards),
+            ("dynamicforward", &self.dynamic_forwards),
+        ] {
+            for v in values {
+                writeln!(w, "{key} {v}")?;
+            }
         }
         let command = if self.command.is_empty() {
             "none"
@@ -499,14 +517,40 @@ mod tests {
             "-oPermitLocalCommand=no",
             "-oClearAllForwardings=yes",
             "-A",
+            "-Y",
+            "-c",
+            "aes128-ctr",
+            "host",
+        ]))
+        .unwrap();
+        assert_eq!(inv.ignored, ["-x", "-A", "-Y", "-c aes128-ctr"]);
+        assert_eq!(inv.options.len(), 3);
+    }
+
+    #[test]
+    fn forward_flags_and_print() {
+        let inv = parse(&args(&[
+            "-N",
             "-L",
             "8080:localhost:80",
+            "-L9090:db:5432",
+            "-R",
+            "0:127.0.0.1:22",
             "-D1080",
             "host",
         ]))
         .unwrap();
-        assert_eq!(inv.ignored, ["-x", "-A", "-L 8080:localhost:80", "-D 1080"]);
-        assert_eq!(inv.options.len(), 3);
+        assert_eq!(inv.local_forwards, ["8080:localhost:80", "9090:db:5432"]);
+        assert_eq!(inv.remote_forwards, ["0:127.0.0.1:22"]);
+        assert_eq!(inv.dynamic_forwards, ["1080"]);
+        assert!(inv.ignored.is_empty());
+        let mut out = Vec::new();
+        inv.write_config(&mut out, "me", 7447).unwrap();
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains(
+            "localforward 8080:localhost:80\nlocalforward 9090:db:5432\n\
+             remoteforward 0:127.0.0.1:22\ndynamicforward 1080\nremotecommand none\n"
+        ));
     }
 
     #[test]
