@@ -831,6 +831,7 @@ dependencies = [
  "minicbor",
  "pem",
  "rpassword",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
