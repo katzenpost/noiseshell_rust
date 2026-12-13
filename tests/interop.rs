@@ -47,6 +47,11 @@ fn stdin_round_trip() {
 }
 
 #[test]
+fn nonblocking_stdout_with_a_slow_reader() {
+    each_transport(scenarios::nonblocking_stdout);
+}
+
+#[test]
 fn rsync() {
     each_transport(scenarios::rsync);
 }

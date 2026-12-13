@@ -2,7 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsFd, BorrowedFd};
+
 use std::path::PathBuf;
 
 use noisesh::agent::{self, StaticKey};
@@ -129,8 +129,7 @@ pub fn has_terminal() -> bool {
 /// newlines. The descriptor is duplicated, not taken: it stays open.
 fn read_passphrase_fd(fd: i32) -> Result<SecretSlice<u8>, String> {
     let bad = || format!("--passphrase-fd: {fd} is not an open file descriptor");
-    let borrowed = borrow_fd(fd).ok_or_else(bad)?;
-    let owned = rustix::io::dup(borrowed).map_err(|_| bad())?;
+    let owned = noisesh::sys::dup_inherited(fd).map_err(|_| bad())?;
     let mut bytes = Vec::new();
     File::from(owned)
         .take(MAX_PASSPHRASE_SIZE + 1)
@@ -146,19 +145,4 @@ fn read_passphrase_fd(fd: i32) -> Result<SecretSlice<u8>, String> {
         .rposition(|b| *b != b'\n' && *b != b'\r')
         .map_or(0, |i| i + 1);
     Ok(SecretSlice::from(exposed[..end].to_vec()))
-}
-
-/// Borrows a descriptor number the user handed to the process, after
-/// checking that it is open.
-#[allow(unsafe_code)]
-fn borrow_fd(fd: i32) -> Option<BorrowedFd<'static>> {
-    if fd < 0 {
-        return None;
-    }
-    // SAFETY: the descriptor is the one the user passed to the process for
-    // the passphrase (as with ssh's and gpg's --passphrase-fd); it is only
-    // used to dup it at once, and fcntl confirms it is open first.
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    rustix::io::fcntl_getfd(borrowed.as_fd()).ok()?;
-    Some(borrowed)
 }

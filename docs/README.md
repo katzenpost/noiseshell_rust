@@ -183,11 +183,13 @@ peer.
   threads and one event queue per session instead of goroutines and
   `select`.
 - The PTY child is started with `setsid` and `TIOCSCTTY` in `pre_exec`
-  (rustix system calls), the only `unsafe` besides `getpeereid` on the
-  BSDs and macOS (rustix has no wrapper) and borrowing the
-  `--passphrase-fd` descriptor. rustix rather than nix: it is already in
-  the dependency graph (tempfile), it wraps `TIOCSCTTY`, the pty calls and
-  `SCM_RIGHTS` safely, and on Linux it needs no libc.
+  (`sys::session_leader_on_spawn`); that, and duplicating the
+  `--passphrase-fd` descriptor, are the new `unsafe` blocks, both in
+  `src/sys.rs`. The connection master owns its socket through `unixsock`
+  and checks peers with `sys::peer_cred`, as the agent does. rustix
+  rather than nix for the rest: it was already a dependency, it wraps
+  `TIOCSCTTY`, the pty calls, termios and `SCM_RIGHTS` safely, and on
+  Linux it needs no libc.
 - The connection master does not set the passed descriptors
   non-blocking: `O_NONBLOCK` belongs to the open file description, which
   the thin client and its terminal share. It reads the passed stdin

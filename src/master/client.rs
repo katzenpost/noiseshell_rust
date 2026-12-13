@@ -10,7 +10,6 @@ use std::thread;
 
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
-use super::owner::check_peer;
 use super::{
     Error, Exit, KIND_EXIT, PASSED_FDS, Request, decode_record, encode_winch, protocol, read_record,
 };
@@ -44,7 +43,8 @@ pub fn connect(path: &Path) -> Result<MasterClient, Error> {
         }
         Err(e) => return Err(e.into()),
     };
-    check_peer(&socket)?;
+    crate::unixsock::check_peer(&socket, crate::sys::uid())
+        .map_err(super::server::from_unixsock)?;
     Ok(MasterClient { socket })
 }
 

@@ -160,6 +160,9 @@ pub fn run_command(mut cmd: Command, stdin: Option<Vec<u8>>) -> Output {
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    // Its own process group, so a timeout kills what it started too
+    // (rsync's noisesh, which would keep the output pipes open).
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = cmd.spawn().unwrap_or_else(|e| panic!("{cmd:?}: {e}"));
     let feeder = stdin.map(|data| {
         let mut input = child.stdin.take().unwrap();
@@ -185,8 +188,18 @@ pub fn run_command(mut cmd: Command, stdin: Option<Vec<u8>>) -> Output {
             break status;
         }
         if Instant::now() > deadline {
-            let _ = child.kill();
-            panic!("{cmd:?} timed out");
+            let _ = rustix::process::kill_process_group(
+                rustix::process::Pid::from_child(&child),
+                rustix::process::Signal::KILL,
+            );
+            let _ = child.wait();
+            let err = err_reader.join().unwrap_or_default();
+            let out = reader.join().unwrap_or_default();
+            panic!(
+                "{cmd:?} timed out; {} bytes of stdout, stderr:\n{}",
+                out.len(),
+                String::from_utf8_lossy(&err)
+            );
         }
         thread::sleep(Duration::from_millis(10));
     };

@@ -46,6 +46,11 @@ fn mceliece() {
 }
 
 #[test]
+fn nonblocking_stdout_with_a_slow_reader() {
+    each(scenarios::nonblocking_stdout);
+}
+
+#[test]
 fn rsync() {
     each(scenarios::rsync);
 }

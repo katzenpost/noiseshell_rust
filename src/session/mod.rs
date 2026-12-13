@@ -5,12 +5,14 @@
 //! [`crate::sessionfsm`].
 
 mod client;
+mod fdio;
 mod server;
 mod spawn;
 
 use std::time::Duration;
 
 pub use client::{Request, Stdio, run};
+pub use fdio::Blocking;
 pub use server::{ServerOptions, serve};
 
 use crate::mux;

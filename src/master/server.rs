@@ -1,10 +1,9 @@
 //! The listening master.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::{self, IoSliceMut, Read, Write};
 use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,14 +16,24 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
-use super::owner::{check_peer, lock_owner, remove_stale, unlock_owner};
 use super::{
     Error, Exit, KIND_REQUEST, KIND_WINCH, MAX_MESSAGE, PASSED_FDS, Request, SOCKET_MODE,
     decode_record, decode_winch, protocol, read_record,
 };
 use crate::cancel::Cancel;
 use crate::channel::Winch;
-use crate::session::Stdio;
+use crate::session::{Blocking, Stdio};
+use crate::{sys, unixsock};
+
+/// The master's view of a socket ownership failure.
+pub(super) fn from_unixsock(e: unixsock::Error) -> Error {
+    match e {
+        unixsock::Error::InUse => Error::InUse,
+        unixsock::Error::ForeignPeer(uid) => Error::ForeignMaster(uid),
+        unixsock::Error::Io(e) => Error::Io(e),
+        other => Error::Io(io::Error::other(other.to_string())),
+    }
+}
 
 /// How often a passed stdin's reader looks at its stop flag.
 const POLL_TICK: Duration = Duration::from_millis(200);
@@ -37,8 +46,11 @@ pub type Handler = Arc<dyn Fn(Request, Stdio, Receiver<Winch>, &Cancel) -> Exit 
 /// own; [`MasterServer::close`] ends it.
 pub struct MasterServer {
     path: PathBuf,
+    /// A second handle on the listening socket, for accepting.
     listener: UnixListener,
-    lock: Mutex<Option<File>>,
+    /// The owned socket; dropping it removes the socket and the lock file
+    /// and releases the lock.
+    owned: Mutex<Option<unixsock::Listener>>,
     wake: (OwnedFd, Mutex<Option<OwnedFd>>),
     active: Mutex<usize>,
     idle: Condvar,
@@ -53,44 +65,23 @@ impl std::fmt::Debug for MasterServer {
 }
 
 impl MasterServer {
-    /// Becomes the master for `path`: takes the owner lock
-    /// ([`Error::InUse`] if another master holds it), removes a stale
-    /// socket file left by a master that died (only after a connect to it
-    /// fails) and binds the socket.
+    /// Becomes the master for `path` through [`unixsock::Listener`]: the
+    /// owner lock ([`Error::InUse`] if another master holds it), a stale
+    /// socket file removed only after a connect to it fails, the socket
+    /// bound with mode 0600.
     ///
     /// # Errors
     ///
     /// Returns [`Error::InUse`] and the operating system's errors.
     pub fn listen(path: &Path) -> Result<MasterServer, Error> {
-        if let Some(dir) = path.parent() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-        }
-        let lock = lock_owner(path)?;
-        let bound = match UnixListener::bind(path) {
-            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {
-                remove_stale(path).and_then(|()| Ok(UnixListener::bind(path)?))
-            }
-            other => other.map_err(Error::from),
-        };
-        let listener = match bound.and_then(|l| {
-            fs::set_permissions(path, fs::Permissions::from_mode(SOCKET_MODE))?;
-            l.set_nonblocking(true)?;
-            Ok(l)
-        }) {
-            Ok(l) => l,
-            Err(e) => {
-                unlock_owner(lock, path);
-                return Err(e);
-            }
-        };
+        let owned = unixsock::Listener::bind(path, SOCKET_MODE).map_err(from_unixsock)?;
+        let listener = owned.listener().try_clone()?;
+        listener.set_nonblocking(true)?;
         let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
         Ok(MasterServer {
             path: path.to_path_buf(),
             listener,
-            lock: Mutex::new(Some(lock)),
+            owned: Mutex::new(Some(owned)),
             wake: (wake_read, Mutex::new(Some(wake_write))),
             active: Mutex::new(0),
             idle: Condvar::new(),
@@ -173,10 +164,7 @@ impl MasterServer {
             return;
         }
         drop(writer);
-        let _ = fs::remove_file(&self.path);
-        if let Some(lock) = self.lock.lock().ok().and_then(|mut l| l.take()) {
-            unlock_owner(lock, &self.path);
-        }
+        drop(self.owned.lock().ok().and_then(|mut o| o.take()));
     }
 }
 
@@ -190,7 +178,7 @@ impl Drop for MasterServer {
 /// descriptors, run the session, send the exit record.
 fn serve_one(mut socket: UnixStream, handler: &Handler) -> Result<(), Error> {
     socket.set_nonblocking(false)?;
-    check_peer(&socket)?;
+    unixsock::check_peer(&socket, sys::uid()).map_err(from_unixsock)?;
     let (request, fds, rest) = receive_request(&socket)?;
     let [stdin, stdout, stderr]: [OwnedFd; PASSED_FDS] =
         fds.try_into().map_err(|_| protocol("descriptor count"))?;
@@ -224,8 +212,8 @@ fn serve_one(mut socket: UnixStream, handler: &Handler) -> Result<(), Error> {
     let stop = stdin.stopper();
     let stdio = Stdio {
         stdin: Some(Box::new(stdin)),
-        stdout: Box::new(File::from(stdout)),
-        stderr: Box::new(File::from(stderr)),
+        stdout: Box::new(Blocking(File::from(stdout))),
+        stderr: Box::new(Blocking(File::from(stderr))),
     };
     let exit = handler(request, stdio, resize, &cancel);
     stop.store(true, Ordering::Release);
@@ -324,7 +312,14 @@ impl Read for PassedStdin {
                 }
             };
             if ready {
-                return self.file.read(buf);
+                match self.file.read(buf) {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) => {}
+                    other => return other,
+                }
             }
         }
     }

@@ -16,7 +16,6 @@
 //! the exchange).
 
 mod client;
-mod owner;
 mod server;
 
 use std::io::{self, Read};
@@ -50,7 +49,7 @@ pub const PASSED_FDS: usize = 3;
 /// The socket's and lock file's permission bits.
 pub const SOCKET_MODE: u32 = 0o600;
 /// The lock file beside the socket that the master holds while it serves.
-pub const LOCK_SUFFIX: &str = ".lock";
+pub const LOCK_SUFFIX: &str = crate::unixsock::LOCK_SUFFIX;
 
 const LIMITS: Limits = Limits {
     max_depth: 8,

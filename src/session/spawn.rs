@@ -69,25 +69,9 @@ pub(super) fn on_pty(mut cmd: Command, master: File, slave: File) -> io::Result<
     cmd.stdin(Stdio::from(slave.try_clone()?))
         .stdout(Stdio::from(slave.try_clone()?))
         .stderr(Stdio::from(slave));
-    become_session_leader(&mut cmd);
+    crate::sys::session_leader_on_spawn(&mut cmd);
     let child = cmd.spawn()?;
     // The slave copies in `cmd` close with it; the child has its own.
     drop(cmd);
     Ok(OnPty { child, master })
-}
-
-/// Makes the child `setsid` and take its stdin (the pty slave) as its
-/// controlling terminal, between fork and exec.
-#[allow(unsafe_code)]
-fn become_session_leader(cmd: &mut Command) {
-    // SAFETY: the closure runs in the forked child before exec and calls
-    // only `setsid` and `ioctl(TIOCSCTTY)`, which rustix issues as plain
-    // system calls: async-signal-safe, no allocation, no locks.
-    unsafe {
-        cmd.pre_exec(|| {
-            rustix::process::setsid()?;
-            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
-            Ok(())
-        });
-    }
 }

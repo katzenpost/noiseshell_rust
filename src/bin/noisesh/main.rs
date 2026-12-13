@@ -24,7 +24,7 @@ use noisesh::conn::{
 use noisesh::log::{Level, Logger};
 use noisesh::master::{self, Exit, MasterServer, OPTION_CONTROL_MASTER};
 use noisesh::mux::Mux;
-use noisesh::session::{self, Stdio};
+use noisesh::session::{self, Blocking, Stdio};
 use noisesh::sshcompat::{self, EXIT_CONNECTION_ERROR, Invocation, OPTION_SEND_ENV};
 use noisesh::transport::Registry;
 
@@ -236,7 +236,7 @@ fn client(args: &[String]) -> Result<i32, String> {
     let stdin: Option<Box<dyn io::Read + Send>> = if inv.stdin_null {
         None
     } else {
-        Some(Box::new(io::stdin()))
+        Some(Box::new(Blocking(std_file(rustix::stdio::stdin())?)))
     };
     let result = session::run(
         &mux,
@@ -248,8 +248,8 @@ fn client(args: &[String]) -> Result<i32, String> {
         },
         Stdio {
             stdin,
-            stdout: Box::new(io::stdout()),
-            stderr: Box::new(io::stderr()),
+            stdout: Box::new(Blocking(std_file(rustix::stdio::stdout())?)),
+            stderr: Box::new(Blocking(std_file(rustix::stdio::stderr())?)),
         },
         &cancel,
         &log,
@@ -262,6 +262,15 @@ fn client(args: &[String]) -> Result<i32, String> {
     drop(master);
     mux.close();
     Ok(code)
+}
+
+/// A standard stream as a file of its own, unbuffered: a duplicate of
+/// the descriptor, so it shares the open file (and a non-blocking flag
+/// the parent set, which [`Blocking`] rides out).
+fn std_file(fd: std::os::fd::BorrowedFd<'static>) -> Result<File, String> {
+    rustix::io::dup(fd)
+        .map(File::from)
+        .map_err(|e| format!("standard stream: {e}"))
 }
 
 /// Closes the master (its socket and lock file) on every way out, also

@@ -159,6 +159,7 @@ fn pass_fd_3(cmd: &mut Command, file: std::fs::File) {
 }
 
 pub fn rsync(f: &Fixture) {
+    eprintln!("rsync over {}", f.transport);
     if !have("rsync") {
         eprintln!("rsync not installed; skipping");
         return;
@@ -177,7 +178,13 @@ pub fn rsync(f: &Fixture) {
         std::fs::Permissions::from_mode(0o600),
     )
     .unwrap();
-    let noisesh = f.client.noisesh.to_str().unwrap();
+    // NOISESH_E2E_DEBUG=1 runs noisesh with -v, its debug lines on stderr.
+    let noisesh = if std::env::var_os("NOISESH_E2E_DEBUG").is_some() {
+        format!("{} -v", f.client.noisesh.display())
+    } else {
+        f.client.noisesh.display().to_string()
+    };
+    let noisesh = noisesh.as_str();
     let to = format!("{}:{}/", f.dest(), dst.display());
     let r = f.run(
         &[],
@@ -434,4 +441,47 @@ pub fn all(server: &Bins, client: &Bins) {
     let f = start(server, client, "tcp", PQ);
     passphrase(&f);
     let _ = MCELIECE;
+}
+
+/// rsync hands its remote shell a non-blocking stdout socket: with a
+/// reader slower than the connection, writes would fail with EAGAIN. Every
+/// byte must still arrive, and the exit status after it.
+pub fn nonblocking_stdout(f: &Fixture) {
+    use std::os::unix::net::UnixStream;
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let mut cmd = f.command(&f.client.noisesh, &[]);
+    cmd.args([
+        f.dest().as_str(),
+        "dd if=/dev/zero bs=65536 count=128 2>/dev/null; exit 3",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(std::os::fd::OwnedFd::from(theirs)))
+    .stderr(Stdio::piped());
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut ours = ours;
+    ours.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap();
+    let mut total = 0usize;
+    let mut buf = [0u8; 4096];
+    loop {
+        match ours.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                assert!(buf[..n].iter().all(|b| *b == 0));
+                total += n;
+                if total % (512 << 10) < n {
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                panic!("read after {total} bytes: {e}");
+            }
+        }
+    }
+    let status = child.wait().unwrap();
+    assert_eq!(total, 128 * 65536, "bytes through a non-blocking stdout");
+    assert_eq!(status.code(), Some(3));
 }
