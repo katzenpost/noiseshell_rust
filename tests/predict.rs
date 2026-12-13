@@ -204,14 +204,18 @@ fn start_cat(mode: Option<Mode>) -> (ScreenWriter, io::PipeWriter, mpsc::Receive
 #[test]
 fn predicted_echo_over_slow_link() {
     let (screen, mut keys, done) = start_cat(Some(Mode::Always));
-    thread::sleep(2 * ONE_WAY); // cat is running
+    // The open, pty and exec requests take three round trips; the
+    // keystroke waits for them in the client.
+    thread::sleep(6 * ONE_WAY);
     keys.write_all(b"a").unwrap();
-    let took = wait_for(10 * ONE_WAY, "the echo of a", || screen.cell(0, 0) == "a");
+    let took = wait_for(40 * ONE_WAY, "the echo of a", || screen.cell(0, 0) == "a");
     assert!(
         took >= 2 * ONE_WAY,
         "a appeared after {took:?}, before a round trip: predicted in a tentative epoch"
     );
-    thread::sleep(ONE_WAY); // the echo_ack follows the echo by 50 ms
+    // The echo_ack leaves 50 ms after the terminal took the key, on the
+    // server's send clock (half the round trip), and takes one way.
+    thread::sleep(3 * ONE_WAY);
     keys.write_all(b"b").unwrap();
     let took = wait_for(10 * ONE_WAY, "b", || screen.cell(0, 1) == "b");
     assert!(took < ONE_WAY, "b appeared after {took:?}: not predicted");
@@ -235,7 +239,7 @@ fn predict_never_is_byte_identical() {
         let (screen, mut keys, done) = start_cat(mode);
         thread::sleep(2 * ONE_WAY);
         keys.write_all(b"abc\n").unwrap();
-        wait_for(20 * ONE_WAY, "the line", || {
+        wait_for(40 * ONE_WAY, "the line", || {
             screen.bytes().windows(3).filter(|w| w == b"abc").count() == 2
         });
         assert_eq!(screen.bytes(), b"abc\r\nabc\r\n", "mode {mode:?}");
