@@ -18,7 +18,7 @@
 //!   no more on the stream) and reset (the stream is finished). [`bridge`]
 //!   on the transport side splices the real QUIC connection to the frames;
 //!   [`Framed`] on the session side is a
-//!   [`Multiplexed`](crate::mux::native::Multiplexed) connection over them
+//!   [`Multiplexed`] connection over them
 //!   whose stream ids are the real transport's ids, so the session's
 //!   per-stream Noise keys match the client's. The control stream (id 0)
 //!   is implicit on both ends.
