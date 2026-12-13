@@ -20,6 +20,7 @@ fn go_bodies() -> Vec<(&'static str, Body)> {
                 x_pixels: 640,
                 y_pixels: 480,
                 modes: Default::default(),
+                echo_ack: false,
             }),
         ),
         (
@@ -31,6 +32,7 @@ fn go_bodies() -> Vec<(&'static str, Body)> {
                 x_pixels: 0,
                 y_pixels: 0,
                 modes: Default::default(),
+                echo_ack: false,
             }),
         ),
         (
@@ -51,6 +53,17 @@ fn go_bodies() -> Vec<(&'static str, Body)> {
                 ]
                 .into_iter()
                 .collect(),
+                echo_ack: false,
+            }),
+        ),
+        (
+            "pty_echo_ack",
+            Body::Pty(Pty {
+                term: "xterm".into(),
+                cols: 80,
+                rows: 24,
+                echo_ack: true,
+                ..Pty::default()
             }),
         ),
         (

@@ -35,6 +35,10 @@ fn num(v: &Value, key: &str) -> u32 {
     u32::try_from(v[key].as_u64().unwrap_or(0)).unwrap()
 }
 
+fn num64(v: &Value, key: &str) -> u64 {
+    v[key].as_u64().unwrap_or(0)
+}
+
 fn text(v: &Value, key: &str) -> String {
     v[key].as_str().unwrap_or_default().to_string()
 }
@@ -84,6 +88,11 @@ fn frame_of(v: &Value) -> Frame {
             id: num(v, "id"),
             ok: v["ok"].as_bool().unwrap_or(false),
             params: unhex(v, "params"),
+        },
+        "echo_ack" => Frame::EchoAck {
+            ch,
+            input_seq: num64(v, "input_seq"),
+            output_offset: num64(v, "output_offset"),
         },
         other => panic!("vector frame kind {other:?}"),
     }
@@ -259,6 +268,11 @@ fn replay(vector: &Value) {
                         Some(other) => panic!("{at}: error {other:?}"),
                     }
                 }
+                "echo_ack" => ch
+                    .as_ref()
+                    .unwrap()
+                    .echo_ack(num64(s, "input_seq"))
+                    .unwrap_or_else(|e| panic!("{at}: echo_ack: {e}")),
                 "close_write" => ch.as_ref().unwrap().close_write().unwrap(),
                 "close_read" => ch.as_ref().unwrap().close_read().unwrap(),
                 "close" => ch.as_ref().unwrap().close().unwrap(),
@@ -305,6 +319,23 @@ fn replay(vector: &Value) {
                     let mut r: &Channel = ch.as_ref().unwrap();
                     r.read_exact(&mut got).unwrap();
                     assert_eq!(got, want, "{at}");
+                }
+                "read_echo" => {
+                    // The data, then the marker at exactly that position.
+                    let want = unhex(s, "data");
+                    let mut got = Vec::new();
+                    let mut buf = vec![0u8; want.len() + 1];
+                    let c = ch.as_ref().unwrap();
+                    loop {
+                        let (n, ack) = c
+                            .receive_echo(&mut buf)
+                            .unwrap_or_else(|e| panic!("{at}: read_echo: {e}"));
+                        got.extend_from_slice(&buf[..n]);
+                        if ack != 0 {
+                            assert_eq!((ack, &got), (num64(s, "input_seq"), &want), "{at}");
+                            break;
+                        }
+                    }
                 }
                 "read_eof" => {
                     let mut rest = Vec::new();

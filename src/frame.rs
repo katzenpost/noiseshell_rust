@@ -199,12 +199,17 @@ pub enum Frame {
     Ping,
     /// Answers a ping.
     Pong,
-    /// Input up to `input_seq` reached the PTY (phase 5).
+    /// Input up to byte `input_seq` reached the PTY, and the first
+    /// `output_offset` bytes of the channel's data show its effect: the
+    /// sender's count of data bytes it had queued on the channel before
+    /// this frame (phase 5b, spec 5.1).
     EchoAck {
         /// The recipient's channel id.
         ch: u32,
-        /// The input sequence number.
+        /// The data bytes the client has sent on the channel.
         input_seq: u64,
+        /// The data bytes the sender queued on the channel before it.
+        output_offset: u64,
     },
 }
 
@@ -238,8 +243,8 @@ impl Kind {
         match self {
             Kind::Rekey | Kind::Ping | Kind::Pong => 0,
             Kind::Eof | Kind::Eor | Kind::Close => 1,
-            Kind::Data | Kind::Stderr | Kind::Credit | Kind::EchoAck => 2,
-            Kind::OpenOk | Kind::OpenErr | Kind::Global | Kind::GlobalReply => 3,
+            Kind::Data | Kind::Stderr | Kind::Credit => 2,
+            Kind::OpenOk | Kind::OpenErr | Kind::Global | Kind::GlobalReply | Kind::EchoAck => 3,
             Kind::Open | Kind::Request | Kind::Reply => 4,
         }
     }
@@ -379,6 +384,7 @@ impl Frame {
             Kind::EchoAck => Frame::EchoAck {
                 ch: f.u32(0)?,
                 input_seq: f.u64(1)?,
+                output_offset: f.u64(2)?,
             },
         };
         Ok(frame)
@@ -446,9 +452,18 @@ impl Frame {
                 Some((2, params)),
             ),
             Frame::Rekey | Frame::Ping | Frame::Pong => (vec![], None),
-            Frame::EchoAck { ch, input_seq } => {
-                (vec![(0, uint32(*ch)), (1, uint(*input_seq))], None)
-            }
+            Frame::EchoAck {
+                ch,
+                input_seq,
+                output_offset,
+            } => (
+                vec![
+                    (0, uint32(*ch)),
+                    (1, uint(*input_seq)),
+                    (2, uint(*output_offset)),
+                ],
+                None,
+            ),
         };
         if let Some((key, params)) = params
             && !params.is_empty()

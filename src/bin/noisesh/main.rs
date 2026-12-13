@@ -9,6 +9,7 @@
 mod file;
 mod forward;
 mod identity;
+mod resume;
 mod target;
 mod tty;
 
@@ -25,13 +26,16 @@ use noisesh::config::DEFAULT_PORT;
 use noisesh::log::Logger;
 use noisesh::master::{self, Exit, FileOpener, MasterServer};
 use noisesh::mux::Mux;
+use noisesh::osc7577;
+use noisesh::predict::Mode;
 use noisesh::session::{self, Blocking, Stdio};
 use noisesh::sshcompat::{self, EXIT_CONNECTION_ERROR, Invocation, OPTION_SEND_ENV};
 
 const NAME: &str = "noisesh";
 const USAGE: &str = "noisesh [-46GNnqsTtVv] [-D [bind_address:]port] [-E log_file] [-F configfile] \
 [-i identity] [-J destination] [-L [bind_address:]port:host:hostport] [-l login_name] \
-[-o option] [-p port] [-R [bind_address:]port:host:hostport] [-W host:port] [user@]host [command ...]";
+[-o option] [-p port] [-R [bind_address:]port:host:hostport] [-W host:port] \
+[--predict=adaptive|always|never|experimental] [user@]host [command ...]";
 const LONG: &str = "noisesh connects to a noiseshd and runs a shell or a command, with the ssh(1)
 flag subset that rsync, git, scp and sftp rely on. Flags are getopt-style:
 clustered (-vvT), values attached (-p2222) or detached (-p 2222), parsing
@@ -41,6 +45,11 @@ or is a literal host[:port]; -p replaces the port. Acted on: -l -p -i -o
 SendEnv= -o StrictHostKeyChecking= -T -q -v -G -N -n -F, and -L -R -D for
 port forwarding (as ssh; -D is a SOCKS5 listener). Other ssh flags are
 accepted and ignored with a warning under -v.
+
+--predict picks predictive local echo on a terminal, as mosh: adaptive
+(the default) shows typed characters before the server echoes them when
+the round trip is long, always whenever confident, never not at all,
+experimental at once.
 
 \"noisesh file\" is file mode (noisesh file --help): a host literally named
 \"file\" must be written user@file or file:port.";
@@ -78,6 +87,8 @@ fn client(args: &[String]) -> Result<i32, String> {
     {
         return tty::completion(shell).map(|()| 0);
     }
+    // Kept out of everything forwarded (OSC 7577 forbids passing it on).
+    let resume_token = osc7577::token();
     let inv = sshcompat::parse(args).map_err(|e| e.to_string())?;
     if inv.version {
         println!("{NAME} version {}", env!("CARGO_PKG_VERSION"));
@@ -111,10 +122,21 @@ fn client(args: &[String]) -> Result<i32, String> {
     // Terminal and sharing decisions, before anything prompts.
     let stdin_is_tty = !inv.stdin_null && noisesh::term::is_terminal(rustix::stdio::stdin());
     let pty = tty::want_tty(&inv, stdin_is_tty).then(|| tty::pty_request(stdin_is_tty));
+    let stdout_is_tty = noisesh::term::is_terminal(rustix::stdio::stdout());
+    let resume = resume::Resumer::new(
+        resume_token,
+        &inv,
+        args,
+        pty.is_some() && stdout_is_tty,
+        &log,
+    )
+    .map(Arc::new);
+    let predicted = predict_mode(&inv, pty.is_some(), stdout_is_tty)?;
     let request = master::Request {
         command: inv.command.clone(),
         env: send_env(&inv),
         pty: pty.clone(),
+        predict: predicted.map(|m| m.name().to_string()).unwrap_or_default(),
     };
 
     // Thin client: a master already holds the connection. Forwards need
@@ -131,9 +153,16 @@ fn client(args: &[String]) -> Result<i32, String> {
             rustix::stdio::stdout(),
             rustix::stdio::stderr(),
         ];
+        if let Some(r) = &resume {
+            r.report(&mut io::stdout());
+        }
         let result = mc.run(&request, stdio, resize, &cancel);
         drop(terminal);
-        return result.map_err(|e| e.to_string());
+        let code = result.map_err(|e| e.to_string())?;
+        if let Some(r) = &resume {
+            r.clear(&mut io::stdout());
+        }
+        return Ok(code);
     }
 
     let client = t.dial()?;
@@ -143,6 +172,12 @@ fn client(args: &[String]) -> Result<i32, String> {
             t.host.address
         );
     }
+    // QUIC migration to a fresh socket when the server goes silent (phase
+    // 5c); other transports cannot.
+    let roam: Option<session::Roam> = client.migrator.map(|m| {
+        let roam: session::Roam = Arc::new(move |timeout| m.migrate(None, timeout));
+        roam
+    });
     let mux = Arc::new(client.mux);
 
     // Become the master for later invocations of the same tuple.
@@ -153,7 +188,7 @@ fn client(args: &[String]) -> Result<i32, String> {
             Ok(server) => {
                 log.debug("connection master", &[("socket", &path.display())]);
                 let server = Arc::new(server.with_files(file_opener(&mux)));
-                let handler = master_handler(&mux, &cancel, &log);
+                let handler = master_handler(&mux, &cancel, &log, roam.clone());
                 let serving = Arc::clone(&server);
                 std::thread::spawn(move || serving.serve(&handler));
                 Some(MasterGuard(server))
@@ -188,6 +223,13 @@ fn client(args: &[String]) -> Result<i32, String> {
     } else {
         Some(Box::new(Blocking(std_file(rustix::stdio::stdin())?)))
     };
+    let stdout = Blocking(std_file(rustix::stdio::stdout())?);
+    // A report rides the session's output between its escape sequences.
+    let watch = resume.as_ref().map(|r| r.watch(stdout));
+    let stdout: Box<dyn io::Write + Send> = match &watch {
+        Some(w) => Box::new(w.writer()),
+        None => Box::new(Blocking(std_file(rustix::stdio::stdout())?)),
+    };
     let result = session::run(
         &mux,
         session::Request {
@@ -195,17 +237,23 @@ fn client(args: &[String]) -> Result<i32, String> {
             env: request.env,
             pty,
             resize,
+            predict: predicted,
+            roam,
         },
         Stdio {
             stdin,
-            stdout: Box::new(Blocking(std_file(rustix::stdio::stdout())?)),
+            stdout,
             stderr: Box::new(Blocking(std_file(rustix::stdio::stderr())?)),
         },
         &cancel,
         &log,
     );
+    drop(watch);
     drop(terminal);
     let code = result.map_err(|e| e.to_string())?;
+    if let Some(r) = &resume {
+        r.clear(&mut io::stdout());
+    }
     if let Some(master) = &master {
         master.0.wait_idle();
     }
@@ -241,7 +289,12 @@ fn file_opener(mux: &Arc<Mux>) -> FileOpener {
 }
 
 /// Runs a passed-in session on this connection.
-fn master_handler(mux: &Arc<Mux>, cancel: &Cancel, log: &Logger) -> master::Handler {
+fn master_handler(
+    mux: &Arc<Mux>,
+    cancel: &Cancel,
+    log: &Logger,
+    roam: Option<session::Roam>,
+) -> master::Handler {
     let mux = Arc::clone(mux);
     let global = cancel.clone();
     let log = log.clone();
@@ -259,6 +312,9 @@ fn master_handler(mux: &Arc<Mux>, cancel: &Cancel, log: &Logger) -> master::Hand
                     env: request.env,
                     pty: request.pty,
                     resize: Some(resize),
+                    // An unknown mode from a thin client predicts nothing.
+                    predict: request.predict.parse::<Mode>().ok(),
+                    roam: roam.clone(),
                 },
                 stdio,
                 session_cancel,
@@ -278,8 +334,19 @@ fn master_handler(mux: &Arc<Mux>, cancel: &Cancel, log: &Logger) -> master::Hand
     )
 }
 
+/// The session's predictive echo mode (phase 5b): `--predict` when given,
+/// else adaptive (mosh's default) when the session has a pty and the
+/// output is a terminal; none predicts nothing.
+fn predict_mode(inv: &Invocation, pty: bool, stdout_is_tty: bool) -> Result<Option<Mode>, String> {
+    if !inv.predict.is_empty() {
+        let mode = inv.predict.parse::<Mode>().map_err(|e| e.to_string())?;
+        return Ok(pty.then_some(mode));
+    }
+    Ok((pty && stdout_is_tty).then_some(Mode::Adaptive))
+}
+
 /// `-o SendEnv=NAME` values that are set locally; `*` and `?` match as in
-/// ssh_config.
+/// ssh_config. The terminal's OSC 7577 token is never sent.
 fn send_env(inv: &Invocation) -> Vec<Env> {
     let mut out = Vec::new();
     for pattern in inv.option_values(OPTION_SEND_ENV) {
@@ -287,7 +354,7 @@ fn send_env(inv: &Invocation) -> Vec<Env> {
             let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
                 continue;
             };
-            if !name.is_empty() && glob_match(pattern, name) {
+            if !name.is_empty() && name != osc7577::ENV_TOKEN && glob_match(pattern, name) {
                 out.push(Env {
                     name: name.to_string(),
                     value: value.to_string(),

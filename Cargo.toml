@@ -45,6 +45,7 @@ signal-hook = "0.3"
 thiserror = "2.0.21"
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "time", "sync"] }
 toml = "1.2.3"
+unicode-width = "0.2.3"
 zeroize = "1.9.2"
 
 [dev-dependencies]

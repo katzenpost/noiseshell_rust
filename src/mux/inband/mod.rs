@@ -150,14 +150,14 @@ impl Mux {
         let window = self.shared.policy.window;
         let mut state = self.shared.lock();
         state.check_open()?;
-        let id = state.add_channel(OpenState::Opening, window);
+        let id = state.add_channel(OpenState::Opening, window, channel_type);
         let open = Frame::Open {
             ch: id,
             channel_type: channel_type.to_string(),
             window,
             params,
         };
-        self.shared.enqueue(&mut state, &open)?;
+        self.shared.enqueue_channel(&mut state, id, &open)?;
         loop {
             state.check_open()?;
             let channel = state.channels.get_mut(&id).ok_or(Error::Closed)?;
@@ -297,19 +297,14 @@ impl Mux {
     /// Returns [`Error::TimedOut`] and the connection's error once it has
     /// ended.
     pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
-        let deadline = deadline(timeout);
-        let mut state = self.shared.lock();
-        state.check_open()?;
-        let pongs = state.pongs;
-        self.shared.enqueue(&mut state, &Frame::Ping)?;
-        while state.pongs == pongs {
-            if Instant::now() >= deadline {
-                return Err(Error::TimedOut);
-            }
-            state = self.shared.wait_until(state, deadline);
-            state.check_open()?;
-        }
-        Ok(())
+        ping(&self.shared, timeout)
+    }
+
+    /// A handle that pings this connection from another thread; once the
+    /// mux has closed, its pings fail at once.
+    #[must_use]
+    pub fn pinger(&self) -> Pinger {
+        Pinger(Arc::clone(&self.shared))
     }
 
     /// Ends the connection; every channel fails with [`Error::Closed`].
@@ -334,6 +329,43 @@ impl Mux {
 impl Drop for Mux {
     fn drop(&mut self) {
         self.close();
+    }
+}
+
+fn ping(shared: &Shared, timeout: Duration) -> Result<(), Error> {
+    let deadline = deadline(timeout);
+    let mut state = shared.lock();
+    state.check_open()?;
+    let pongs = state.pongs;
+    shared.enqueue(&mut state, &Frame::Ping)?;
+    while state.pongs == pongs {
+        if Instant::now() >= deadline {
+            return Err(Error::TimedOut);
+        }
+        state = shared.wait_until(state, deadline);
+        state.check_open()?;
+    }
+    Ok(())
+}
+
+/// Pings an in-band mux from another thread ([`Mux::pinger`]).
+#[derive(Clone)]
+pub struct Pinger(Arc<Shared>);
+
+impl Pinger {
+    /// As [`Mux::ping`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Mux::ping`].
+    pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
+        ping(&self.0, timeout)
+    }
+}
+
+impl std::fmt::Debug for Pinger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pinger").finish_non_exhaustive()
     }
 }
 

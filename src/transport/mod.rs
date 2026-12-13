@@ -328,6 +328,16 @@ impl Conn {
         }
     }
 
+    /// The handle that moves a dialed QUIC connection to a new socket
+    /// (roaming, phase 5c); none for streams and accepted connections.
+    #[must_use]
+    pub fn migrator(&self) -> Option<quic::Migrator> {
+        match self {
+            Conn::Quic(q) => q.migrator(),
+            _ => None,
+        }
+    }
+
     /// Starts the multiplexer for a connection whose handshake produced
     /// `session`: the native one on QUIC, the in-band one otherwise.
     ///

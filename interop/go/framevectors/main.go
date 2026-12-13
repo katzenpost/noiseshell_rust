@@ -50,7 +50,7 @@ func main() {
 		{"rekey", &frame.Rekey{}},
 		{"ping", &frame.Ping{}},
 		{"pong", &frame.Pong{}},
-		{"echo_ack", &frame.EchoAck{Ch: 1, InputSeq: 1 << 40}},
+		{"echo_ack", &frame.EchoAck{Ch: 1, InputSeq: 1 << 40, Out: 1 << 33}},
 	}
 	bodies := []struct {
 		name string
@@ -59,6 +59,7 @@ func main() {
 		{"pty", &channel.PTY{Term: "xterm-256color", Cols: 80, Rows: 24, XPixels: 640, YPixels: 480}},
 		{"pty_no_pixels", &channel.PTY{Term: "vt100", Cols: 80, Rows: 24}},
 		{"pty_modes", &channel.PTY{Term: "xterm", Cols: 80, Rows: 24, Modes: map[uint8]uint32{1: 3, 3: 127, 53: 1, 72: 0, 128: 38400, 129: 38400}}},
+		{"pty_echo_ack", &channel.PTY{Term: "xterm", Cols: 80, Rows: 24, EchoAck: true}},
 		{"env", &channel.Env{Name: "GIT_PROTOCOL", Value: "version=2"}},
 		{"shell", &channel.Shell{}},
 		{"exec", &channel.Exec{Command: "rsync --server --sender . /src"}},

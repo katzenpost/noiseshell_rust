@@ -93,6 +93,67 @@ impl Channel {
         self.receive_stream(Stream::Data, buf)
     }
 
+    /// [`Channel::receive`] that also reports the peer's `echo_ack`
+    /// markers at their place in the stream: it returns no data past a
+    /// marker not yet reported, and the second value is the newest marker
+    /// this call passed (0 for none). It may return no data with a marker.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::receive`].
+    pub fn receive_echo(&self, buf: &mut [u8]) -> Result<(usize, u64), Error> {
+        let window = self.shared.policy.window;
+        let mut state = self.shared.lock();
+        loop {
+            let ended = state.check_open();
+            let Some(channel) = state.channels.get_mut(&self.id) else {
+                return Ok((0, 0));
+            };
+            if !channel.data.is_empty() || channel.marks.ready() {
+                let len = channel.marks.limit(channel.data.len().min(buf.len()));
+                for (slot, byte) in buf.iter_mut().zip(channel.data.drain(..len)) {
+                    *slot = byte;
+                }
+                let ack = channel.marks.consumed(len);
+                let credit = channel.consume(u32::try_from(len).unwrap_or(u32::MAX), window);
+                if let Some(credit) = credit {
+                    self.shared.enqueue(&mut state, &credit)?;
+                }
+                return Ok((len, ack));
+            }
+            ended?;
+            if !channel.readable() {
+                return Ok((0, 0));
+            }
+            state = self.shared.wait(state);
+        }
+    }
+
+    /// Sends an `echo_ack` marker after the data written so far (phase
+    /// 5b, spec 5.1): the output before it shows the effect of the peer's
+    /// input up to byte `seq`. It waits for the send clock like data.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::send`].
+    pub fn echo_ack(&self, seq: u64) -> Result<(), Error> {
+        let mut state = self.shared.lock();
+        state.check_open()?;
+        let channel = state.channels.get_mut(&self.id).ok_or(Error::Closed)?;
+        if channel.failed || channel.local_eof || channel.local_closed {
+            return Err(Error::Closed);
+        }
+        if channel.peer_eor {
+            return Err(Error::PeerStoppedReading);
+        }
+        let ack = Frame::EchoAck {
+            ch: channel.peer_id,
+            input_seq: seq,
+            output_offset: channel.queued,
+        };
+        self.shared.enqueue_channel(&mut state, self.id, &ack)
+    }
+
     /// Sends `eof`: this side writes no more. Reading still works.
     ///
     /// # Errors
@@ -111,7 +172,7 @@ impl Channel {
         let eof = Frame::Eof {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &eof)?;
+        self.shared.enqueue_channel(&mut state, self.id, &eof)?;
         self.shared.notify();
         Ok(())
     }
@@ -133,11 +194,12 @@ impl Channel {
         }
         channel.local_eor = true;
         channel.data.clear();
+        channel.marks.reset();
         channel.stderr.clear();
         let eor = Frame::Eor {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &eor)?;
+        self.shared.enqueue_channel(&mut state, self.id, &eor)?;
         self.shared.notify();
         Ok(())
     }
@@ -164,7 +226,7 @@ impl Channel {
         let close = Frame::Close {
             ch: channel.peer_id,
         };
-        self.shared.enqueue(&mut state, &close)?;
+        self.shared.enqueue_channel(&mut state, self.id, &close)?;
         self.shared.notify();
         Ok(())
     }
@@ -199,7 +261,7 @@ impl Channel {
             kind: kind.to_string(),
             params,
         };
-        self.shared.enqueue(&mut state, &request)?;
+        self.shared.enqueue_channel(&mut state, self.id, &request)?;
         loop {
             state.check_open()?;
             let channel = state.channels.get_mut(&self.id).ok_or(Error::Closed)?;
@@ -277,16 +339,20 @@ impl Channel {
         channel.send_window -= u32::try_from(len).unwrap_or(u32::MAX);
         let chunk = bytes[..len].to_vec();
         let frame = match stream {
-            Stream::Data => Frame::Data {
-                ch: channel.peer_id,
-                bytes: chunk,
-            },
+            Stream::Data => {
+                // An echo_ack queued next follows these bytes.
+                channel.queued += len as u64;
+                Frame::Data {
+                    ch: channel.peer_id,
+                    bytes: chunk,
+                }
+            }
             Stream::Stderr => Frame::Stderr {
                 ch: channel.peer_id,
                 bytes: chunk,
             },
         };
-        self.shared.enqueue(&mut state, &frame)?;
+        self.shared.enqueue_channel(&mut state, self.id, &frame)?;
         Ok(len)
     }
 
@@ -306,6 +372,10 @@ impl Channel {
                 let len = buffer.len().min(buf.len());
                 for (slot, byte) in buf.iter_mut().zip(buffer.drain(..len)) {
                     *slot = byte;
+                }
+                if let Stream::Data = stream {
+                    // Markers passed by a plain read are not reported.
+                    channel.marks.consumed(len);
                 }
                 let credit = channel.consume(u32::try_from(len).unwrap_or(u32::MAX), window);
                 if let Some(credit) = credit {
@@ -434,7 +504,8 @@ impl Request {
             ok,
             params,
         };
-        self.shared.enqueue(&mut state, &reply)
+        self.shared
+            .enqueue_channel(&mut state, self.channel_id, &reply)
     }
 }
 
@@ -470,7 +541,7 @@ impl Incoming {
         let mut state = self.shared.lock();
         state.check_open()?;
         let window = self.shared.policy.window;
-        let id = state.add_channel(OpenState::Open, window);
+        let id = state.add_channel(OpenState::Open, window, &self.channel_type);
         if let Some(channel) = state.channels.get_mut(&id) {
             channel.set_peer(self.peer_id, self.window);
             channel.has_handle = true;
@@ -480,7 +551,7 @@ impl Incoming {
             peer_ch: id,
             window,
         };
-        self.shared.enqueue(&mut state, &open_ok)?;
+        self.shared.enqueue_channel(&mut state, id, &open_ok)?;
         drop(state);
         Ok(Channel::new(
             Arc::clone(&self.shared),

@@ -159,6 +159,13 @@ fn command() -> Command {
         .arg(value("o", "option", "ssh option"))
         .arg(value("p", "port", "port"))
         .arg(value("W", "host:port", "stdio forward"))
+        .arg(
+            Arg::new("predict")
+                .long("predict")
+                .value_name("mode")
+                .value_parser(["adaptive", "always", "never", "experimental"])
+                .help("predictive local echo, as mosh"),
+        )
         .arg(Arg::new("destination").value_name("[user@]host"))
         .arg(
             Arg::new("command")

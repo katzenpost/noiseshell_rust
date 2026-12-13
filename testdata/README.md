@@ -1,10 +1,13 @@
 # Test vectors
 
-All vectors come from noiseshell_go at the merge of its phase 2 (PR #4,
-`phase2-pty-master`), commit
-`1bf206e1542674de19047f23dcecb0cecfdfa21368df40e61e8170de44e64f9b`. The
-phase 1 files are unchanged from PR #2 (`b72e98b4bc79`); phase 2 added
-the pty modes body, the hello payload and the channel frame sequences.
+The wire vectors come from noiseshell_go `main`, commit
+`46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2`, which
+has phase 5 (predictive echo, roaming, output pacing). From its phase 2
+merge (PR #4, `1bf206e1542674de19047f23dcecb0cecfdfa21368df40e61e8170de44e64f9b`)
+to that commit the key file and handshake vectors are unchanged; phase 5
+gave `echo_ack` its output offset, the `pty` request its `echo_ack` key
+and the channel frame sequences three `echo_ack` scenarios. The phase 1
+files are unchanged from PR #2 (`b72e98b4bc79`).
 
 | File | Source | Read by |
 |---|---|---|
@@ -14,7 +17,10 @@ the pty modes body, the hello payload and the channel frame sequences.
 | `interop/channel.json` | `testdata/interop/channel.json`, copied unchanged | `tests/channel_vectors.rs` |
 
 `interop/vectors.sh <noiseshell_go checkout>` regenerates them and
-compares them with these files.
+compares them with these files. The end-to-end interop
+(`interop/session-interop.sh`, `interop/e2e-interop.sh`) still runs
+against the phase 2 commit, whose binaries read the configuration layout
+this crate writes.
 
 The agent and file mode vectors come from noiseshell_go `main`, commit
 `46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2`: the

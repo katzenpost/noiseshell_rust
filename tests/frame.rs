@@ -128,6 +128,7 @@ fn go_frames() -> Vec<(&'static str, Frame)> {
             Frame::EchoAck {
                 ch: 1,
                 input_seq: 1 << 40,
+                output_offset: 1 << 33,
             },
         ),
     ]
@@ -159,6 +160,31 @@ fn every_kind_is_covered() {
 #[test]
 fn ping_vector_from_the_spec() {
     assert_eq!(hex::encode(Frame::Ping.encode().unwrap()), "a2000f01a0");
+}
+
+/// Spec 4.1: `echo_ack{ch 9, input_seq 5, output_offset 2}`, and Go's
+/// `TestEchoAckVector`.
+#[test]
+fn echo_ack_vector_from_the_spec() {
+    let ack = Frame::EchoAck {
+        ch: 9,
+        input_seq: 5,
+        output_offset: 2,
+    };
+    assert_eq!(hex::encode(ack.encode().unwrap()), "a2001101a3000901050202");
+    assert_eq!(
+        Frame::decode(&common::hex("a2001101a3000901050202")).unwrap(),
+        ack
+    );
+    // The phase 2 form without the offset still decodes, as offset 0.
+    assert_eq!(
+        Frame::decode(&common::hex("a2001101a200090105")).unwrap(),
+        Frame::EchoAck {
+            ch: 9,
+            input_seq: 5,
+            output_offset: 0
+        }
+    );
 }
 
 #[test]

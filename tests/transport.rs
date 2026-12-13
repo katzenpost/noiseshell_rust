@@ -428,3 +428,63 @@ fn quic_large_messages_cross_quickly() {
         start.elapsed()
     );
 }
+
+/// Migrating between loopback sockets in the middle of a transfer (phase
+/// 5c, Go's `TestMigrateMidTransfer`): every byte arrives, in order, and
+/// the server sees the client's new address; an accepted connection has
+/// no migrator, as only a client migrates.
+#[test]
+fn quic_migrate_mid_transfer() {
+    const TOTAL: usize = 8 << 20;
+    const CHUNK: usize = 64 << 10;
+    let (mut client, mut server) = quic_pair();
+    client.write_all(b"c").unwrap();
+    let mut one = [0u8; 1];
+    server.read_exact(&mut one).unwrap();
+    let migrator = client.migrator().expect("a dialed connection migrates");
+    assert!(
+        server.migrator().is_none(),
+        "an accepted connection migrated"
+    );
+    let client = quic_parts(client);
+    let server = quic_parts(server);
+    let src: Vec<u8> = (0..TOTAL).map(|i| (i * 31 + i / 977) as u8).collect();
+    let before = migrator.local_addr().unwrap();
+    let mut seen = vec![before];
+    thread::scope(|s| {
+        let received = s.spawn(|| {
+            let mut stream = server.accept_stream().unwrap();
+            let mut got = Vec::new();
+            stream.recv.read_to_end(&mut got).unwrap();
+            got
+        });
+        let mut stream = client.open_stream(WAIT).unwrap();
+        for off in (0..TOTAL).step_by(CHUNK) {
+            stream.send.write_all(&src[off..off + CHUNK]).unwrap();
+            if off == TOTAL / 4 || off == TOTAL / 2 {
+                migrator
+                    .migrate(Some("127.0.0.1:0".parse().unwrap()), WAIT)
+                    .unwrap_or_else(|e| panic!("migrate at {off}: {e}"));
+                seen.push(migrator.local_addr().unwrap());
+            }
+        }
+        stream.send.finish();
+        assert!(received.join().unwrap() == src, "bytes lost or reordered");
+    });
+    seen.dedup();
+    assert_eq!(seen.len(), 3, "local addresses {seen:?}");
+    let now = migrator.local_addr().unwrap().to_string();
+    assert_eq!(server.remote_addr(), now, "the server follows the client");
+}
+
+/// A migration after the connection closed opens no socket.
+#[test]
+fn quic_migrate_after_close_fails() {
+    let (client, _server) = quic_pair();
+    let migrator = client.migrator().unwrap();
+    client.close();
+    let err = migrator
+        .migrate(Some("127.0.0.1:0".parse().unwrap()), WAIT)
+        .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected);
+}

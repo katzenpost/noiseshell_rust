@@ -126,6 +126,9 @@ pub struct Request {
     pub env: Vec<Env>,
     /// The pty request, if the thin client wants one.
     pub pty: Option<Pty>,
+    /// The thin client's `--predict` mode for the session the master
+    /// runs for it (phase 5b); empty predicts nothing.
+    pub predict: String,
 }
 
 /// The end of the exchange: the remote exit code, or an error message
@@ -177,11 +180,14 @@ impl Request {
         if let Some(pty) = &self.pty {
             fields.push((2, body_value(&Body::Pty(pty.clone()))));
         }
+        if !self.predict.is_empty() {
+            fields.push((3, Value::Text(self.predict.clone())));
+        }
         record(KIND_REQUEST, IntMap::build(fields))
     }
 
     fn decode(body: Value) -> Result<Request, Error> {
-        let mut f = IntMap::new(body, 3).map_err(protocol)?;
+        let mut f = IntMap::new(body, 4).map_err(protocol)?;
         let command = f.text(0).map_err(protocol)?;
         let env = match f.take(1) {
             None => Vec::new(),
@@ -201,7 +207,13 @@ impl Request {
                 _ => return Err(protocol("pty")),
             },
         };
-        Ok(Request { command, env, pty })
+        let predict = f.text(3).map_err(protocol)?;
+        Ok(Request {
+            command,
+            env,
+            pty,
+            predict,
+        })
     }
 }
 
@@ -301,6 +313,7 @@ mod tests {
                 modes: [(53, 1)].into_iter().collect(),
                 ..Pty::default()
             }),
+            predict: "always".into(),
         };
         let rec = request.encode().unwrap();
         let (kind, body) = decode_record(&rec[2..]).unwrap();

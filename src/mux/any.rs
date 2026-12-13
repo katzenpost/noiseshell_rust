@@ -51,6 +51,30 @@ pub struct Stderr<'c> {
     channel: &'c Channel,
 }
 
+/// Pings a connection from another thread ([`Mux::pinger`]).
+#[derive(Debug, Clone)]
+pub enum Pinger {
+    /// On the in-band mux.
+    Inband(inband::Pinger),
+    /// On the native mux.
+    Native(native::Pinger),
+}
+
+impl Pinger {
+    /// Sends a ping and waits for the pong: a round trip that skips the
+    /// send clock.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`], or the connection's error once it has ended.
+    pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
+        match self {
+            Pinger::Inband(p) => p.ping(timeout),
+            Pinger::Native(p) => p.ping(timeout),
+        }
+    }
+}
+
 impl From<inband::Mux> for Mux {
     fn from(m: inband::Mux) -> Mux {
         Mux::Inband(m)
@@ -160,6 +184,17 @@ impl Mux {
         }
     }
 
+    /// A handle that pings this connection from another thread (the
+    /// session heartbeat, phase 5); once the mux has closed, its pings
+    /// fail at once.
+    #[must_use]
+    pub fn pinger(&self) -> Pinger {
+        match self {
+            Mux::Inband(m) => Pinger::Inband(m.pinger()),
+            Mux::Native(m) => Pinger::Native(m.pinger()),
+        }
+    }
+
     /// Ends the connection; every channel fails with [`Error::Closed`].
     pub fn close(&self) {
         match self {
@@ -234,6 +269,36 @@ impl Channel {
         match self {
             Channel::Inband(c) => c.receive(buf),
             Channel::Native(c) => c.receive(buf),
+        }
+    }
+
+    /// Reads channel data and the peer's `echo_ack` markers at their place
+    /// in the stream (phase 5b): no data past a marker not yet reported is
+    /// returned, and the second value is the newest marker this call
+    /// passed (0 for none). It may return no data with a marker; `(0, 0)`
+    /// is end of stream.
+    ///
+    /// # Errors
+    ///
+    /// The connection's error once it has ended and nothing is buffered.
+    pub fn receive_echo(&self, buf: &mut [u8]) -> Result<(usize, u64), Error> {
+        match self {
+            Channel::Inband(c) => c.receive_echo(buf),
+            Channel::Native(c) => c.receive_echo(buf),
+        }
+    }
+
+    /// Sends an `echo_ack` marker after the data written so far (phase
+    /// 5b, spec 5.1): the output before it shows the effect of the peer's
+    /// input up to byte `seq`. It waits for the send clock like data.
+    ///
+    /// # Errors
+    ///
+    /// As [`Channel::send`].
+    pub fn echo_ack(&self, seq: u64) -> Result<(), Error> {
+        match self {
+            Channel::Inband(c) => c.echo_ack(seq),
+            Channel::Native(c) => c.echo_ack(seq),
         }
     }
 

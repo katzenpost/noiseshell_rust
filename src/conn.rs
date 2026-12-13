@@ -282,6 +282,9 @@ pub struct Client {
     pub host_key: Vec<u8>,
     /// Whether this connection recorded the host key for the first time.
     pub host_key_new: bool,
+    /// Moves the connection to a new local socket on QUIC (roaming,
+    /// phase 5c); none on other transports.
+    pub migrator: Option<transport::quic::Migrator>,
 }
 
 /// Connects, runs the handshake with the hello and verifies or records
@@ -403,12 +406,14 @@ pub fn dial(opts: DialOptions<'_>) -> Result<Client, Error> {
             &[("address", &address), ("fingerprint", &fp)],
         );
     }
+    let migrator = conn.migrator();
     let mux = conn.into_mux(session)?;
     Ok(Client {
         mux,
         caps,
         host_key,
         host_key_new,
+        migrator,
     })
 }
 

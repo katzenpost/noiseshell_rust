@@ -6,8 +6,10 @@ this crate implements its sections 1 to 5, 7, 9 and 10 as noiseshell_go
 has them at its phase 2 merge, and, from the spec on noiseshell_go's
 `main`, section 12 (the agent), the socket ownership rules of section 10,
 file mode (section 6, in the library and in `noisesh file` and
-`noiseshd`), port forwarding (section 5.2) and the fingerprint words and
-identicon, and, behind the `pigeonhole` feature, section 13 as
+`noiseshd`), port forwarding (section 5.2), the fingerprint words and
+identicon, phase 5 (the coalescing rules of 4.1, roaming in 4.2,
+`echo_ack`, predictive echo and output pacing in 5.1, and OSC 7577 resume
+reports), and, behind the `pigeonhole` feature, section 13 as
 noiseshell_go's `main` has it since its pigeonhole service rewrite (below).
 Where the two implementations differ, the differences are below. None changes a
 byte on the wire for inputs Go produces.
@@ -345,3 +347,78 @@ a host's `voucher_file` and `state_dir`) is not ported.
   builds katzenpost's Go localnet in process and is not ported.
 - Privilege separation is not in this crate yet; a pigeonhole listener
   runs under `--no-privsep` like every other.
+
+## Phase 5: predictive echo, roaming, output pacing
+
+The reference is noiseshell_go `main` (`46ae998`), which
+`testdata/README.md` and CI pin for the wire vectors and for
+`interop/predict-interop.sh`. That script runs library peers
+(`interop/go/ptypeer`, `examples/pty_peer.rs`) built in the Go checkout
+rather than the Go binaries, which on `main` read `~/.noisesh` where this
+crate's still use the XDG layout. These differences remain; none is
+visible on the wire to a Go peer.
+
+### Coalescing and pacing
+
+- The in-band coalescer is Go's (a control queue drained first, then
+  `session` channels, then the rest, each class in rotation, a bulk frame
+  never more than one record late, control frames flushing at once). Two
+  things are kept from this crate's sender: a rekey that came due without
+  room in a record is owed a frame slot in the next, and a frame larger
+  than a record leaves alone (Go's builder would leave it queued). An
+  `open_err` rejecting a peer's open goes on the control queue (Go: the
+  rejected channel's queue; nothing else of that channel is ever sent).
+  Go's cap on unread control replies (its PR 46) is not ported.
+- On the native mux a run of `data`, `stderr` and `echo_ack` frames
+  queued behind each other leaves in one record; Go sends a record per
+  frame. Records of several frames are what the spec defines and what
+  both readers take; without it an acknowledgement per keystroke cost a
+  QUIC write each.
+- `tests/pacing.rs` is Go's pacing test without its heap check: the tests
+  share the process here. The bound on what arrives after the signal is
+  the check that output was paced.
+
+### Screen model and prediction
+
+- The escape-sequence parser is a port of charmbracelet/x/ansi v0.11.6's
+  (the one Go's `term.Screen` and engine use), table and all, so both
+  split a byte stream alike, C1 controls and UTF-8 included. String
+  sequences (OSC, DCS, SOS, PM, APC) are consumed without keeping their
+  data, which nothing reads.
+- Character widths come from unicode-width; Go uses go-runewidth. They
+  disagree on a few emoji and ambiguous-width characters, and go-runewidth
+  makes ambiguous characters wide in an East Asian locale; here they are
+  always narrow. Only the client's model and its predictions see widths.
+- A wide character printed on a one-column screen is dropped (Go's model
+  indexes past the row).
+- The engine's clock is `Instant`; a prediction never timed counts as
+  pending for ever, as Go's zero time does.
+- The heartbeat pings in a thread of its own and folds the round trip in
+  on its next tick, at most 50 ms later.
+- A server that refuses a `pty` request carrying `echo_ack` (one from
+  before phase 5, whose strict decoder rejects the unknown key) is asked
+  again without it, and the session predicts nothing (mode `never`,
+  banner and roaming kept). Go asks once.
+- A thin client's `--predict` mode travels in the master request's key 3,
+  as Go's; an unknown mode predicts nothing.
+
+### Roaming
+
+- quinn has no path API like quic-go's `AddPath`, `Probe` and `Switch`.
+  `quic::Migrator` rebinds the dialing endpoint to a fresh UDP socket:
+  quinn sends from it at once, with a new connection id and a ping, the
+  server validates the new path, and the migration is done when a packet
+  arrives on the new socket. If none does within the timeout the endpoint
+  goes back to its old socket. While it waits all traffic uses the new
+  socket, where quic-go keeps sending on the old path until the probe
+  succeeds. quinn drops the old socket once a packet arrives on the new
+  one; Go keeps every old path's socket until the connection closes.
+- Only a dialed connection has a migrator (`conn::Client::migrator`), as
+  only a client migrates in Go.
+
+### OSC 7577
+
+- The terminal's `OSC7577_TOKEN` stays in noisesh's environment: removing
+  it takes `unsafe` in Rust 2024, which this crate keeps to `src/sys.rs`
+  for system calls. It is never passed on: `-o SendEnv` skips it, and
+  noisesh starts no other programs.

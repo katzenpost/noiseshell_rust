@@ -20,7 +20,11 @@ interoperate with noiseshell_go's binaries in both directions.
 `noisesh-keygen` and `noisesh-agent` (the key agent and its client
 library) work. Port forwarding (`-L`, `-R`, `-D`) and file mode
 (`noisesh file`) work between noisesh and noiseshd, also across the two
-implementations; noisesh does not use the agent yet. There is no
+implementations; noisesh does not use the agent yet. On a terminal
+noisesh predicts local echo as mosh does (`--predict`), shows mosh's
+"last contact" banner when the server goes quiet, moves a QUIC
+connection to a fresh socket to roam, and reports interactive sessions
+to terminals that resume them (OSC 7577). There is no
 privilege separation yet, and no security review. It is not SSH and does not read OpenSSH
 files. If you need a remote shell today, use
 [OpenSSH](https://www.openssh.com/).
@@ -169,7 +173,12 @@ proves it:
   (`tests/forward_interop.rs`);
 - `interop/fingerprint-vectors.sh`: the host key words and identicons,
   plain and in colour, as Go's `fingerprint` renders them
-  (`testdata/fingerprint_vectors.json`).
+  (`testdata/fingerprint_vectors.json`);
+- predictive echo and roaming (against noiseshell_go `main`):
+  `interop/predict-interop.sh` runs Go and Rust servers and clients in
+  all pairings over tcp and quic: `echo_ack` markers checked against the
+  input and output, a predicting pty session, and a session across two
+  QUIC connection migrations.
 
 ## Testing
 

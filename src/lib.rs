@@ -48,6 +48,8 @@ pub mod master;
 pub mod mux;
 pub mod netaddr;
 pub mod noise;
+pub mod osc7577;
+pub mod predict;
 pub mod protocol;
 mod random;
 pub mod schemes;

@@ -65,7 +65,8 @@ impl Sender {
         Ok(())
     }
 
-    /// Waits until a record is due: a full record at once, a flush at once,
+    /// Waits until a record is due: a full record at once, a flush or a
+    /// control frame ([`flushes_now`](crate::mux::flushes_now)) at once,
     /// otherwise after the collection delay but no sooner than one send
     /// interval after the previous record. `None` once the connection has
     /// ended.
@@ -83,12 +84,17 @@ impl Sender {
             if state.flush_requests > state.flushes_done {
                 return Some(Work::Flush(state.flush_requests));
             }
-            if !state.pending.is_empty()
-                && self.fills_record(state.pending_bytes + ARRAY_HEADER_MAX)
+            if state.urgent {
+                state.urgent = false;
+                if state.pending_bytes > 0 {
+                    return Some(Work::Everything);
+                }
+            }
+            if state.pending_bytes > 0 && self.fills_record(state.pending_bytes + ARRAY_HEADER_MAX)
             {
                 return Some(Work::FullRecords);
             }
-            if state.pending.is_empty() {
+            if state.pending_bytes == 0 {
                 due = None;
                 state = self.shared.wait_for_send_clock(state, None);
                 continue;
@@ -136,10 +142,11 @@ impl Sender {
         size >= self.shared.policy.record_plaintext
     }
 
-    /// Takes the frames of the next record, or `None` if what is pending
-    /// should wait for the clock: only a last batch under the record target
-    /// waits, unless `everything`. The first frame is always taken, so a
-    /// frame larger than the record target still goes out.
+    /// Takes the frames of the next record (see
+    /// [`State::build_record`](super::state::State) for the order), or
+    /// `None` if what is pending should wait for the clock: less than a
+    /// record's worth waits, unless `everything`. A frame larger than the
+    /// record target still goes out, alone.
     ///
     /// A rekey that came due in an earlier batch without room for its
     /// frame is owed: this batch keeps a frame and the frame's bytes free
@@ -158,26 +165,28 @@ impl Sender {
             (MAX_FRAMES_PER_RECORD, 0)
         };
         let mut state = self.shared.lock();
-        let mut items = Vec::new();
-        let mut size = ARRAY_HEADER_MAX;
-        while let Some(item) = state.pending.front() {
-            let fits = size + item.len() + reserved <= record_plaintext;
-            if items.len() == max_frames || (!fits && (!items.is_empty() || rekey_owed)) {
-                break;
-            }
-            size += item.len();
-            state.pending_bytes -= item.len();
-            items.extend(state.pending.pop_front());
-        }
-        let last = state.pending.is_empty();
-        let rekey_alone = rekey_owed && items.is_empty() && !last;
-        if (items.is_empty() && !rekey_alone)
-            || (last && !everything && !self.fills_record(size + reserved))
+        if state.pending_bytes == 0
+            || (!everything
+                && !self.fills_record(state.pending_bytes + ARRAY_HEADER_MAX + reserved))
         {
-            for item in items.into_iter().rev() {
-                state.pending_bytes += item.len();
-                state.pending.push_front(item);
-            }
+            return Ok(None);
+        }
+        let (mut items, mut size) =
+            state.build_record(record_plaintext.saturating_sub(reserved), max_frames);
+        if items.is_empty()
+            && !rekey_owed
+            && let Some(item) = state.take_first()
+        {
+            size += item.len();
+            items.push(item);
+        }
+        let last = state.pending_bytes == 0;
+        if last {
+            // Whatever made the flush urgent has left with this record.
+            state.urgent = false;
+        }
+        let rekey_alone = rekey_owed && items.is_empty() && !last;
+        if items.is_empty() && !rekey_alone {
             return Ok(None);
         }
         drop(state);
@@ -370,6 +379,17 @@ mod tests {
         let frames = [data(100)];
         let (record, wakeups) = first_record(ARRAY_HEADER_MAX + encoded_len(&frames) + 1, &frames);
         assert!(record.is_empty(), "sent before the clock");
+        assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
+    }
+
+    /// A control frame leaves at once, with the data queued before it,
+    /// though the record is far from full and the clock far off (phase
+    /// 5a, spec 4.1).
+    #[test]
+    fn a_control_frame_is_sent_at_once_with_the_data_before_it() {
+        let frames = [data(10), Frame::Ping];
+        let (record, wakeups) = first_record(1 << 16, &frames);
+        assert_eq!(record, frames);
         assert!(wakeups <= FEW_WAKEUPS, "sender woke {wakeups} times");
     }
 

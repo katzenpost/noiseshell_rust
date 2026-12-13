@@ -5,6 +5,14 @@
 //! A mode the platform lacks is skipped in both directions, as in Go:
 //! IUTF8 exists only on Linux there, and speeds travel only from BSD and
 //! macOS (Go's Linux termios has no speed fields).
+//!
+//! [`screen`] is the screen model predictive echo checks its predictions
+//! against (phase 5b).
+
+pub(crate) mod ansi;
+pub mod screen;
+
+pub use screen::{Cell, Rendition, Screen, ScreenModes, rune_width};
 
 use std::collections::BTreeMap;
 use std::os::fd::AsFd;

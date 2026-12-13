@@ -6,9 +6,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use super::Policy;
+use super::batch::ARRAY_HEADER_MAX;
 use crate::frame::{Frame, Params};
 use crate::mux::{
-    CREDIT_THRESHOLD_DIVISOR, Conn, Error, INCOMING_QUEUE, OPEN_ERR_RESOURCE, REQUEST_QUEUE,
+    CREDIT_THRESHOLD_DIVISOR, Conn, EchoMarks, Error, INCOMING_QUEUE, OPEN_ERR_RESOURCE,
+    PRIORITY_TYPE, REQUEST_QUEUE, flushes_now,
 };
 
 /// Everything shared between the threads, behind one lock.
@@ -25,10 +27,28 @@ pub(super) struct Shared {
 }
 
 /// The mutable state of the connection.
+///
+/// The coalescer's queues (PLAN 3.3a; phase 5a, spec 4.1): `ctrl` holds
+/// encoded frames with no ordering relation to any channel's frames
+/// (credit, global, global_reply, ping, pong, the open_err of an open
+/// never offered to the application) and is drained first; every other
+/// frame waits in its channel's queue, in the order it was produced, and
+/// `hot` and `bulk` list the channels with queued frames, those of
+/// [`PRIORITY_TYPE`] before the rest, each rotated to the back when a
+/// record fills before it is empty. `urgent` is set by a frame
+/// [`flushes_now`] says about and makes the next record leave without
+/// waiting for the clock.
 pub(super) struct State {
-    /// Encoded frames waiting for a record.
-    pub(super) pending: VecDeque<Vec<u8>>,
+    pub(super) ctrl: VecDeque<Vec<u8>>,
+    /// Each listed channel's queued frames, by this side's id.
+    pub(super) queues: HashMap<u32, VecDeque<Vec<u8>>>,
+    pub(super) hot: VecDeque<u32>,
+    pub(super) bulk: VecDeque<u32>,
+    /// Every queued byte.
     pub(super) pending_bytes: usize,
+    pub(super) urgent: bool,
+    /// The last record carried no bulk frame although some were queued.
+    bulk_owed: bool,
     pub(super) channels: HashMap<u32, ChannelState>,
     next_id: u32,
     /// The peer's opens waiting for accept.
@@ -58,9 +78,13 @@ pub(super) struct ChannelState {
     pub(super) open: OpenState,
     /// Whether a [`Channel`](super::Channel) handle refers to it.
     pub(super) has_handle: bool,
+    /// A [`PRIORITY_TYPE`] channel: its frames go ahead of the others'.
+    pub(super) hot: bool,
 
     pub(super) data: VecDeque<u8>,
     pub(super) stderr: VecDeque<u8>,
+    /// Where the peer's echo_ack markers sit in `data`.
+    pub(super) marks: EchoMarks,
     /// Bytes the peer may still send.
     recv_window: u32,
     /// Bytes read but not yet credited back.
@@ -68,6 +92,8 @@ pub(super) struct ChannelState {
     pub(super) peer_eof: bool,
     pub(super) local_eor: bool,
 
+    /// Data bytes queued to send: the next echo_ack's position.
+    pub(super) queued: u64,
     pub(super) send_window: u32,
     /// The window the peer announced, which credit may not exceed.
     peer_window: u32,
@@ -193,9 +219,23 @@ impl Shared {
         self.send_clock.notify_one();
     }
 
-    /// Queues a frame for the sending thread and wakes it.
+    /// Queues a frame with no ordering relation to any channel's frames
+    /// for the sending thread and wakes it.
     pub(super) fn enqueue(&self, state: &mut State, frame: &Frame) -> Result<(), Error> {
         state.enqueue(frame)?;
+        self.send_clock.notify_one();
+        Ok(())
+    }
+
+    /// Queues a frame of channel `id` behind the channel's earlier frames
+    /// and wakes the sending thread.
+    pub(super) fn enqueue_channel(
+        &self,
+        state: &mut State,
+        id: u32,
+        frame: &Frame,
+    ) -> Result<(), Error> {
+        state.enqueue_channel(id, frame)?;
         self.send_clock.notify_one();
         Ok(())
     }
@@ -222,8 +262,13 @@ impl State {
     /// The state of a connection with no channels yet.
     pub(super) fn new() -> State {
         State {
-            pending: VecDeque::new(),
+            ctrl: VecDeque::new(),
+            queues: HashMap::new(),
+            hot: VecDeque::new(),
+            bulk: VecDeque::new(),
             pending_bytes: 0,
+            urgent: false,
+            bulk_owed: false,
             channels: HashMap::new(),
             next_id: 0,
             incoming: VecDeque::new(),
@@ -239,17 +284,133 @@ impl State {
         }
     }
 
-    /// Encodes a frame onto the pending queue for the sending thread.
+    /// Encodes a frame onto the control queue, which the coalescer drains
+    /// ahead of every channel queue. It is for frames whose order against
+    /// a channel's frames does not matter: credit, global, global_reply,
+    /// ping, pong and the open_err of an open never offered to the
+    /// application. A channel's own frames go through
+    /// [`State::enqueue_channel`].
     pub(super) fn enqueue(&mut self, frame: &Frame) -> Result<(), Error> {
         let encoded = frame.encode().map_err(|e| Error::Protocol(e.to_string()))?;
-        self.pending_bytes += encoded.len();
-        self.pending.push_back(encoded);
+        self.queued(frame, encoded.len());
+        self.ctrl.push_back(encoded);
         Ok(())
     }
 
+    /// Encodes a frame onto channel `id`'s queue, behind the channel's
+    /// earlier frames (open, data, stderr, eof, eor, close, request, reply
+    /// and echo_ack keep their order within a channel, so an exit_status
+    /// request still follows the last output), and lists the channel for
+    /// the coalescer.
+    pub(super) fn enqueue_channel(&mut self, id: u32, frame: &Frame) -> Result<(), Error> {
+        let encoded = frame.encode().map_err(|e| Error::Protocol(e.to_string()))?;
+        self.queued(frame, encoded.len());
+        match self.queues.get_mut(&id) {
+            Some(queue) => queue.push_back(encoded),
+            None => {
+                self.queues.insert(id, VecDeque::from([encoded]));
+                let hot = self.channels.get(&id).is_some_and(|c| c.hot);
+                if hot {
+                    self.hot.push_back(id);
+                } else {
+                    self.bulk.push_back(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn queued(&mut self, frame: &Frame, len: usize) {
+        self.pending_bytes += len;
+        if flushes_now(frame.kind()) {
+            self.urgent = true;
+        }
+    }
+
+    /// Takes the frames of one record off the queues: the control queue
+    /// first, then the priority channels, then the rest, so a credit, a
+    /// keystroke and a chunk of file data leave together with the
+    /// keystroke never behind the chunk. The record holds at most
+    /// `max_frames` frames and `record_plaintext` bytes, the batch head
+    /// included; returns its frames and that size.
+    ///
+    /// Strict priority alone would starve the bulk channels while a
+    /// session channel keeps a record's worth queued (a yes, a cat), so the
+    /// bulk list is owed a frame after a record that carried none of its
+    /// frames although it had some queued: the next record then leaves
+    /// room (bytes and a frame slot) for the head bulk channel's first
+    /// frame before the control and priority frames take the rest, and
+    /// they fill whatever bulk does not use afterwards. A bulk frame is
+    /// therefore never more than one record late, the priority frames still
+    /// lead every record, and each channel's frames keep their order.
+    pub(super) fn build_record(
+        &mut self,
+        record_plaintext: usize,
+        max_frames: usize,
+    ) -> (Vec<Vec<u8>>, usize) {
+        let mut rec = Record {
+            items: Vec::new(),
+            size: ARRAY_HEADER_MAX,
+            byte_limit: record_plaintext,
+            frame_limit: max_frames,
+        };
+        let owed_len = self
+            .bulk_owed
+            .then(|| self.bulk.front())
+            .flatten()
+            .and_then(|id| self.queues.get(id))
+            .and_then(|q| q.front())
+            .map(Vec::len);
+        if let Some(len) = owed_len {
+            rec.byte_limit = rec.byte_limit.saturating_sub(len);
+            rec.frame_limit = rec.frame_limit.saturating_sub(1);
+        }
+        rec.take(&mut self.ctrl);
+        drain_channels(&mut self.hot, &mut self.queues, &mut rec);
+        rec.byte_limit = record_plaintext;
+        rec.frame_limit = max_frames;
+        let before = rec.items.len();
+        drain_channels(&mut self.bulk, &mut self.queues, &mut rec);
+        let took_bulk = rec.items.len() > before;
+        if owed_len.is_some() {
+            // Top up with what the reservation held back.
+            rec.take(&mut self.ctrl);
+            drain_channels(&mut self.hot, &mut self.queues, &mut rec);
+        }
+        self.bulk_owed = !self.bulk.is_empty() && !took_bulk;
+        self.pending_bytes -= rec.size - ARRAY_HEADER_MAX;
+        (rec.items, rec.size)
+    }
+
+    /// Takes the first queued frame, whatever its size, in the order
+    /// [`State::build_record`] would: so a frame larger than a record
+    /// still goes out, alone.
+    pub(super) fn take_first(&mut self) -> Option<Vec<u8>> {
+        let item = match self.ctrl.pop_front() {
+            Some(item) => item,
+            None => {
+                let list = if self.hot.is_empty() {
+                    &mut self.bulk
+                } else {
+                    &mut self.hot
+                };
+                let id = *list.front()?;
+                let queue = self.queues.get_mut(&id)?;
+                let item = queue.pop_front()?;
+                if queue.is_empty() {
+                    self.queues.remove(&id);
+                    list.pop_front();
+                }
+                item
+            }
+        };
+        self.pending_bytes -= item.len();
+        Some(item)
+    }
+
     /// Applies one frame from the peer: updates the channels and queues any
-    /// answer on `pending`. It does no I/O and takes no lock, so a sequence
-    /// of frames can be checked without a connection.
+    /// answer. It does no I/O and takes no lock, so a sequence of frames
+    /// can be checked without a connection.
     pub(super) fn dispatch(&mut self, frame: Frame, window: u32) -> Result<(), Error> {
         match frame {
             Frame::Open {
@@ -284,7 +445,7 @@ impl State {
                 if channel.local_closed {
                     // The open was abandoned: close it and wait for the
                     // peer's close.
-                    return self.enqueue(&Frame::Close { ch: peer_ch });
+                    return self.enqueue_channel(ch, &Frame::Close { ch: peer_ch });
                 }
             }
             Frame::OpenErr { ch, code, message } => {
@@ -330,10 +491,10 @@ impl State {
                 });
                 channel.local_closed = true;
                 channel.fail();
-                self.forget_if_finished(ch);
                 if let Some(answer) = answer {
-                    self.enqueue(&answer)?;
+                    self.enqueue_channel(ch, &answer)?;
                 }
+                self.forget_if_finished(ch);
             }
             Frame::Request {
                 ch,
@@ -353,7 +514,7 @@ impl State {
                         ok: false,
                         params: Vec::new(),
                     };
-                    return self.enqueue(&refusal);
+                    return self.enqueue_channel(ch, &refusal);
                 }
                 channel.requests.push_back(PeerRequest { id, kind, params });
             }
@@ -387,9 +548,26 @@ impl State {
             },
             Frame::Ping => self.enqueue(&Frame::Pong)?,
             Frame::Pong => self.pongs += 1,
-            // The receiving thread rekeys after the record; echo_ack is
-            // phase 5.
-            Frame::Rekey | Frame::EchoAck { .. } => {}
+            Frame::EchoAck {
+                ch,
+                input_seq,
+                output_offset,
+            } => {
+                // Placed in the data stream for a marked read (phase 5b);
+                // it has no part in the channel's lifecycle.
+                let channel = self.peer_channel(ch)?;
+                if channel.readable() {
+                    channel
+                        .marks
+                        .arrived(output_offset, input_seq)
+                        .map_err(|e| match e {
+                            Error::Protocol(m) => Error::Protocol(format!("{m} (channel {ch})")),
+                            other => other,
+                        })?;
+                }
+            }
+            // The receiving thread rekeys after the record.
+            Frame::Rekey => {}
         }
         Ok(())
     }
@@ -440,10 +618,13 @@ impl State {
     }
 
     /// Registers a new channel of this side and returns its id.
-    pub(super) fn add_channel(&mut self, open: OpenState, window: u32) -> u32 {
+    /// A channel of [`PRIORITY_TYPE`] has its frames sent first.
+    pub(super) fn add_channel(&mut self, open: OpenState, window: u32, channel_type: &str) -> u32 {
         self.next_id += 1;
         let id = self.next_id;
-        self.channels.insert(id, ChannelState::new(open, window));
+        let mut channel = ChannelState::new(open, window);
+        channel.hot = channel_type == PRIORITY_TYPE;
+        self.channels.insert(id, channel);
         id
     }
 
@@ -479,18 +660,67 @@ impl State {
     }
 }
 
+/// A record being built by [`State::build_record`].
+struct Record {
+    items: Vec<Vec<u8>>,
+    /// The plaintext so far, the batch head included.
+    size: usize,
+    byte_limit: usize,
+    frame_limit: usize,
+}
+
+impl Record {
+    /// Moves the leading frames of `queue` that fit within the limits into
+    /// the record.
+    fn take(&mut self, queue: &mut VecDeque<Vec<u8>>) {
+        while let Some(item) = queue.front() {
+            if self.items.len() >= self.frame_limit || self.size + item.len() > self.byte_limit {
+                return;
+            }
+            self.size += item.len();
+            self.items.extend(queue.pop_front());
+        }
+    }
+}
+
+/// Fills the record from the listed channels in order. A channel emptied
+/// leaves the list; the first one the record has no room for goes to the
+/// back, for fairness among channels of one class, and ends the pass.
+fn drain_channels(
+    list: &mut VecDeque<u32>,
+    queues: &mut HashMap<u32, VecDeque<Vec<u8>>>,
+    rec: &mut Record,
+) {
+    while let Some(&id) = list.front() {
+        let Some(queue) = queues.get_mut(&id) else {
+            list.pop_front();
+            continue;
+        };
+        rec.take(queue);
+        if !queue.is_empty() {
+            list.rotate_left(1);
+            return;
+        }
+        queues.remove(&id);
+        list.pop_front();
+    }
+}
+
 impl ChannelState {
     fn new(open: OpenState, window: u32) -> ChannelState {
         ChannelState {
             peer_id: 0,
             open,
             has_handle: false,
+            hot: false,
             data: VecDeque::new(),
             stderr: VecDeque::new(),
+            marks: EchoMarks::default(),
             recv_window: window,
             consumed: 0,
             peer_eof: false,
             local_eor: false,
+            queued: 0,
             send_window: 0,
             peer_window: 0,
             local_eof: false,
@@ -510,6 +740,11 @@ impl ChannelState {
         self.peer_id = peer_id;
         self.send_window = peer_window;
         self.peer_window = peer_window;
+    }
+
+    /// Whether more data may still arrive for the reader.
+    pub(super) fn readable(&self) -> bool {
+        !(self.peer_eof || self.peer_closed || self.local_eor || self.local_closed || self.failed)
     }
 
     /// Ends the channel locally: every waiter sees it closed.
@@ -547,6 +782,9 @@ impl ChannelState {
             return Ok(self.consume(len, window));
         }
         self.buffer(stream).extend(bytes);
+        if let Stream::Data = stream {
+            self.marks.data(bytes.len());
+        }
         Ok(None)
     }
 
@@ -620,12 +858,11 @@ mod tests {
         for frame in frames {
             state.dispatch(frame, WINDOW)?;
         }
-        let sent = state
-            .pending
-            .drain(..)
-            .map(|b| Frame::decode(&b).unwrap())
-            .collect();
-        state.pending_bytes = 0;
+        let mut sent = Vec::new();
+        while state.pending_bytes > 0 {
+            let (items, _) = state.build_record(usize::MAX, usize::MAX);
+            sent.extend(items.iter().map(|b| Frame::decode(b).unwrap()));
+        }
         Ok(sent)
     }
 
@@ -689,7 +926,7 @@ mod tests {
     #[test]
     fn a_channel_from_open_to_close() {
         let mut state = State::new();
-        let id = state.add_channel(OpenState::Opening, WINDOW);
+        let id = state.add_channel(OpenState::Opening, WINDOW, PRIORITY_TYPE);
         let opened = vec![
             Frame::OpenOk {
                 ch: id,
@@ -725,7 +962,7 @@ mod tests {
             "unknown channel"
         );
 
-        let id = state.add_channel(OpenState::Open, WINDOW);
+        let id = state.add_channel(OpenState::Open, WINDOW, PRIORITY_TYPE);
         state.channels.get_mut(&id).unwrap().set_peer(9, 100);
         let overrun = vec![Frame::Data {
             ch: id,
@@ -733,7 +970,7 @@ mod tests {
         }];
         assert!(answers(&mut state, overrun).is_err(), "window overrun");
 
-        let id = state.add_channel(OpenState::Open, WINDOW);
+        let id = state.add_channel(OpenState::Open, WINDOW, PRIORITY_TYPE);
         state.channels.get_mut(&id).unwrap().set_peer(9, 100);
         let credit = vec![Frame::Credit { ch: id, bytes: 1 }];
         assert!(
@@ -748,4 +985,6 @@ mod tests {
         }];
         assert!(answers(&mut state, reply).is_err(), "reply to no request");
     }
+
+    mod coalescer;
 }
