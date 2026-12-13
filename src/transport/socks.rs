@@ -230,7 +230,7 @@ impl Transport for Socks {
         Err(Error::NoListener)
     }
 
-    fn bind(&self, _address: &str) -> Result<OwnedFd, Error> {
+    fn bind(&self, _address: &str) -> Result<Option<OwnedFd>, Error> {
         Err(Error::NoListener)
     }
 

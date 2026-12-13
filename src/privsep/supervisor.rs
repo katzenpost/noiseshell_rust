@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use super::ipc::{self, Conn, ONCE, PERMIT, Permits, Table};
 use super::proto::{
-    Authorize, Config, ListenerSpec, SandboxStatus, T_AUTHORIZE, T_AUTHORIZE_NO, T_AUTHORIZE_OK,
-    T_CONFIG, T_SANDBOX_STATUS,
+    Authorize, Config, ListenerSpec, NO_FD, SandboxStatus, T_AUTHORIZE, T_AUTHORIZE_NO,
+    T_AUTHORIZE_OK, T_CONFIG, T_SANDBOX_STATUS,
 };
 use super::session::SessionParams;
 use super::{
@@ -158,22 +158,31 @@ impl Supervisor {
             };
             let socket = registry
                 .lookup(&name)
-                .and_then(|c| c(&transport::Options::default()))
+                .and_then(|c| c(&l.transport_options()))
                 .and_then(|t| t.bind(&l.listen))
                 .map_err(bind_error)?;
-            let addr = bound_addr(&name, socket.as_fd(), &l.listen)?;
+            // A socket the transport role inherits; or none, and the
+            // transport role listens itself before its sandbox
+            // (pigeonhole).
+            let (fd, addr) = match &socket {
+                Some(s) => (
+                    i64::from(s.as_raw_fd()),
+                    bound_addr(&name, s.as_fd(), &l.listen)?,
+                ),
+                None => (NO_FD, l.listen.clone()),
+            };
             let framed = name == transport::NAME_QUIC;
             self.listeners.push(BoundListener {
                 spec: ListenerSpec {
-                    fd: i64::from(socket.as_raw_fd()),
+                    fd,
                     transport: name,
                     protocol: file.protocol.clone(),
                     framed,
                     listen: l.listen.clone(),
-                    daemon: String::new(),
-                    state_dir: String::new(),
+                    daemon: l.daemon.clone(),
+                    state_dir: l.state_dir.clone(),
                 },
-                socket: Some(socket),
+                socket,
                 addr,
                 protocol_name: l.protocol.clone(),
                 protocol_string: protocol.to_string(),

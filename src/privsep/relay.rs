@@ -770,7 +770,9 @@ pub fn bridge(
     cancel: &Cancel,
 ) -> io::Result<()> {
     match (real, framed) {
-        (transport::Conn::Stream(stream), false) => bridge_plain(stream, socketpair, cancel),
+        (transport::Conn::Stream(stream), false) => bridge_plain(&stream, socketpair, cancel),
+        #[cfg(feature = "pigeonhole")]
+        (transport::Conn::Pigeonhole(conn), false) => bridge_plain(&conn, socketpair, cancel),
         (transport::Conn::Quic(quic), true) => bridge_framed(quic, socketpair, cancel),
         (real, _) => {
             real.close();
@@ -782,18 +784,15 @@ pub fn bridge(
     }
 }
 
-/// Copies a bare stream both ways; the first direction to end ends both.
-fn bridge_plain(
-    stream: transport::tcp::Stream,
-    socketpair: UnixStream,
-    cancel: &Cancel,
-) -> io::Result<()> {
-    let mut net_in = mux::Conn::try_clone(&stream)?;
-    let mut net_out = mux::Conn::try_clone(&stream)?;
+/// Copies a bare stream (tcp, socks, pigeonhole) both ways; the first
+/// direction to end ends both.
+fn bridge_plain(stream: &dyn mux::Conn, socketpair: UnixStream, cancel: &Cancel) -> io::Result<()> {
+    let mut net_in = stream.try_clone()?;
+    let mut net_out = stream.try_clone()?;
     let mut pair_in = socketpair.try_clone()?;
     let mut pair_out = socketpair.try_clone()?;
     let stop = {
-        let net = mux::Conn::try_clone(&stream)?;
+        let net = stream.try_clone()?;
         let pair = socketpair.try_clone()?;
         Arc::new(move || {
             let _ = net.shutdown();
@@ -814,7 +813,6 @@ fn bridge_plain(
     let _ = io::copy(&mut pair_in, &mut net_out);
     stop();
     let _ = up.join();
-    drop(stream);
     Ok(())
 }
 

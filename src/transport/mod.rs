@@ -149,12 +149,14 @@ pub trait Transport: Send + Sync {
 
     /// Opens the listening socket for `address` without serving on it, so
     /// that a privileged process can hand it to an unprivileged one as a
-    /// descriptor (PLAN section 4).
+    /// descriptor (PLAN section 4); none for a transport without a socket
+    /// (pigeonhole), which the unprivileged process opens with
+    /// [`Transport::listen`] instead.
     ///
     /// # Errors
     ///
     /// Returns the transport's or the operating system's error.
-    fn bind(&self, address: &str) -> Result<OwnedFd, Error>;
+    fn bind(&self, address: &str) -> Result<Option<OwnedFd>, Error>;
 
     /// Serves on a socket from [`Transport::bind`], bound in this process
     /// or inherited, and owns it from then on.

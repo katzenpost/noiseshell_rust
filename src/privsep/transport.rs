@@ -134,7 +134,12 @@ fn listen(
     inherited: &[i32],
     log: &Logger,
 ) -> Result<Box<dyn Listener>, Error> {
-    let tr = registry.lookup(&spec.transport)?(&transport::Options::default())?;
+    let options = transport::Options {
+        daemon: spec.daemon.clone(),
+        state_dir: spec.state_dir.clone(),
+        ..transport::Options::default()
+    };
+    let tr = registry.lookup(&spec.transport)?(&options)?;
     if spec.fd == NO_FD {
         let listener = tr.listen(&spec.listen)?;
         log.info(

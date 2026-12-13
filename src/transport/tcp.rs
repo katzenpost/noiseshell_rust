@@ -121,7 +121,7 @@ impl Transport for Tcp {
             Address::Unix(p) => Some(p),
             Address::Tcp(_) => None,
         };
-        let socket = self.bind(address)?;
+        let socket = bind_socket(address)?;
         let mut listener = stream_listener(socket)?;
         // A listener of this process removes its socket file on close.
         listener.path = path;
@@ -129,11 +129,8 @@ impl Transport for Tcp {
     }
 
     /// Binds and listens on a TCP or unix stream socket.
-    fn bind(&self, address: &str) -> Result<OwnedFd, Error> {
-        Ok(match split_address(address)? {
-            Address::Tcp(a) => TcpListener::bind(a)?.into(),
-            Address::Unix(p) => UnixListener::bind(&p)?.into(),
-        })
+    fn bind(&self, address: &str) -> Result<Option<OwnedFd>, Error> {
+        bind_socket(address).map(Some)
     }
 
     /// Serves on a bound TCP or unix stream socket. A unix socket's file is
@@ -141,6 +138,14 @@ impl Transport for Tcp {
     fn listen_fd(&self, socket: OwnedFd) -> Result<Box<dyn Listener>, Error> {
         Ok(Box::new(stream_listener(socket)?))
     }
+}
+
+/// A listening TCP or unix stream socket for a listen address.
+fn bind_socket(address: &str) -> Result<OwnedFd, Error> {
+    Ok(match split_address(address)? {
+        Address::Tcp(a) => TcpListener::bind(a)?.into(),
+        Address::Unix(p) => UnixListener::bind(&p)?.into(),
+    })
 }
 
 /// Wraps a listening stream socket, TCP or unix by its address family.

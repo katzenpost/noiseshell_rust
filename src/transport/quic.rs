@@ -394,13 +394,12 @@ impl Transport for Quic {
 
     /// `address` is `host:port`; port 0 picks a free one.
     fn listen(&self, address: &str) -> Result<Box<dyn Listener>, Error> {
-        let socket = self.bind(address)?;
-        self.listen_fd(socket)
+        self.listen_fd(udp_socket(resolve(address)?)?.into())
     }
 
     /// A UDP socket bound to `address`, its buffers raised.
-    fn bind(&self, address: &str) -> Result<OwnedFd, Error> {
-        Ok(udp_socket(resolve(address)?)?.into())
+    fn bind(&self, address: &str) -> Result<Option<OwnedFd>, Error> {
+        Ok(Some(udp_socket(resolve(address)?)?.into()))
     }
 
     /// QUIC on a bound UDP socket, from [`Transport::bind`] in this
