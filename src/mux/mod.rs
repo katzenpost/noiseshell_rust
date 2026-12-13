@@ -15,7 +15,7 @@ mod echo;
 pub mod inband;
 pub mod native;
 
-pub use any::{Channel, Incoming, Mux, Request, Stderr};
+pub use any::{Channel, Incoming, Mux, Pinger, Request, Stderr};
 pub use global::GlobalRequest;
 pub use echo::{EchoMarks, MAX_ECHO_MARKS};
 

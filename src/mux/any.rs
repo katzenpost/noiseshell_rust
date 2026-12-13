@@ -51,6 +51,30 @@ pub struct Stderr<'c> {
     channel: &'c Channel,
 }
 
+/// Pings a connection from another thread ([`Mux::pinger`]).
+#[derive(Debug, Clone)]
+pub enum Pinger {
+    /// On the in-band mux.
+    Inband(inband::Pinger),
+    /// On the native mux.
+    Native(native::Pinger),
+}
+
+impl Pinger {
+    /// Sends a ping and waits for the pong: a round trip that skips the
+    /// send clock.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`], or the connection's error once it has ended.
+    pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
+        match self {
+            Pinger::Inband(p) => p.ping(timeout),
+            Pinger::Native(p) => p.ping(timeout),
+        }
+    }
+}
+
 impl From<inband::Mux> for Mux {
     fn from(m: inband::Mux) -> Mux {
         Mux::Inband(m)
@@ -157,6 +181,17 @@ impl Mux {
         match self {
             Mux::Inband(m) => m.ping(timeout),
             Mux::Native(m) => m.ping(timeout),
+        }
+    }
+
+    /// A handle that pings this connection from another thread (the
+    /// session heartbeat, phase 5); once the mux has closed, its pings
+    /// fail at once.
+    #[must_use]
+    pub fn pinger(&self) -> Pinger {
+        match self {
+            Mux::Inband(m) => Pinger::Inband(m.pinger()),
+            Mux::Native(m) => Pinger::Native(m.pinger()),
         }
     }
 

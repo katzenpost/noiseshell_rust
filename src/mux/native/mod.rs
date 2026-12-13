@@ -369,32 +369,14 @@ impl Mux {
     ///
     /// [`Error::TimedOut`], and the connection's error once it has ended.
     pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
-        let deadline = deadline(timeout);
-        let pongs = {
-            let state = self.core.lock();
-            if let Some(e) = &state.closed {
-                return Err(e.clone());
-            }
-            state.pongs
-        };
-        self.core.send_control(&Frame::Ping)?;
-        let mut state = self.core.lock();
-        while state.pongs == pongs {
-            if let Some(e) = &state.closed {
-                return Err(e.clone());
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                return Err(Error::TimedOut);
-            }
-            state = self
-                .core
-                .changed
-                .wait_timeout(state, deadline - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        Ok(())
+        self.core.ping(timeout)
+    }
+
+    /// A handle that pings this connection from another thread; once the
+    /// mux has closed, its pings fail at once.
+    #[must_use]
+    pub fn pinger(&self) -> Pinger {
+        Pinger(Arc::clone(&self.core))
     }
 
     /// Ends the connection; every channel fails with [`Error::Closed`].
@@ -429,9 +411,58 @@ impl std::fmt::Debug for Mux {
     }
 }
 
+/// Pings a native mux from another thread ([`Mux::pinger`]).
+#[derive(Clone)]
+pub struct Pinger(Arc<MuxCore>);
+
+impl Pinger {
+    /// As [`Mux::ping`].
+    ///
+    /// # Errors
+    ///
+    /// As [`Mux::ping`].
+    pub fn ping(&self, timeout: Duration) -> Result<(), Error> {
+        self.0.ping(timeout)
+    }
+}
+
+impl std::fmt::Debug for Pinger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pinger").finish_non_exhaustive()
+    }
+}
+
 impl MuxCore {
     fn lock(&self) -> MutexGuard<'_, MuxState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn ping(&self, timeout: Duration) -> Result<(), Error> {
+        let deadline = deadline(timeout);
+        let pongs = {
+            let state = self.lock();
+            if let Some(e) = &state.closed {
+                return Err(e.clone());
+            }
+            state.pongs
+        };
+        self.send_control(&Frame::Ping)?;
+        let mut state = self.lock();
+        while state.pongs == pongs {
+            if let Some(e) = &state.closed {
+                return Err(e.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::TimedOut);
+            }
+            state = self
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        Ok(())
     }
 
     fn check_open(&self) -> Result<(), Error> {

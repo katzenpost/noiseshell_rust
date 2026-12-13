@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use rustix::event::{PollFd, PollFlags, poll};
 use rustix::process::{Pid, Signal, kill_process_group};
 
+use super::echo::EchoAcker;
 use super::spawn::{self, OnPty, Piped};
 use super::{
     DEFAULT_PATH, DEFAULT_SHELL, Error, HANGUP_GRACE, OUTPUT_DRAIN_GRACE, OUTPUT_IDLE,
@@ -454,13 +455,28 @@ impl Server {
         self.pid = Some(child.id());
         self.master = Some(master);
         self.watch(child);
+        let echo_ack = pty.echo_ack;
         self.begin_io = Some(Box::new(move |s: &mut Server| {
-            let channel = Arc::clone(&s.channel);
-            s.tasks.push(thread::spawn(move || {
-                // Client data to the terminal; eof has no effect on it.
-                copy_from_channel(&channel, &mut writer);
-            }));
-            let out = s.drain_task(reader, false);
+            let acker = echo_ack.then(|| Arc::new(EchoAcker::new(Arc::clone(&s.channel))));
+            let out = match &acker {
+                Some(acker) => {
+                    // The pty copying with echo_ack markers (phase 5b).
+                    let a = Arc::clone(acker);
+                    s.tasks
+                        .push(thread::spawn(move || a.copy_input(&mut writer)));
+                    let a = Arc::clone(acker);
+                    s.tasks.push(thread::spawn(move || a.run()));
+                    s.drain_task_with(reader, false, Some(Arc::clone(acker)))
+                }
+                None => {
+                    let channel = Arc::clone(&s.channel);
+                    s.tasks.push(thread::spawn(move || {
+                        // Client data to the terminal; eof has no effect on it.
+                        copy_from_channel(&channel, &mut writer);
+                    }));
+                    s.drain_task(reader, false)
+                }
+            };
             let events = s.events.clone();
             s.tasks.push(thread::spawn(move || {
                 let _ = out.join();
@@ -497,10 +513,23 @@ impl Server {
         reader: R,
         stderr: bool,
     ) -> JoinHandle<()> {
+        self.drain_task_with(reader, stderr, None)
+    }
+
+    /// As [`Server::drain_task`], writing through the echo acker when
+    /// there is one, so output and markers stay in order.
+    fn drain_task_with<R: Read + AsFd + Send + 'static>(
+        &self,
+        reader: R,
+        stderr: bool,
+        acker: Option<Arc<EchoAcker>>,
+    ) -> JoinHandle<()> {
         let channel = Arc::clone(&self.channel);
         let closing = Arc::clone(&self.closing);
         let stop = Arc::clone(&self.stop);
-        thread::spawn(move || drain(reader, &channel, stderr, &closing, &stop))
+        thread::spawn(move || {
+            drain(reader, &channel, stderr, acker.as_deref(), &closing, &stop);
+        })
     }
 
     /// Sends `exit_status` or `exit_signal` and reports `ExitAcked` when
@@ -568,6 +597,7 @@ fn drain(
     mut reader: impl Read + AsFd,
     channel: &Channel,
     stderr: bool,
+    acker: Option<&EchoAcker>,
     closing: &AtomicBool,
     stop: &AtomicBool,
 ) {
@@ -599,7 +629,9 @@ fn drain(
             Ok(n) => n,
         };
         if sink_open {
-            let sent = if stderr {
+            let sent = if let Some(acker) = acker {
+                acker.send(&buf[..n])
+            } else if stderr {
                 channel.stderr().write_all(&buf[..n])
             } else {
                 let mut w = channel;

@@ -196,6 +196,8 @@ fn client(args: &[String]) -> Result<i32, String> {
             env: request.env,
             pty,
             resize,
+            predict: None,
+            roam: None,
         },
         Stdio {
             stdin,
@@ -260,6 +262,8 @@ fn master_handler(mux: &Arc<Mux>, cancel: &Cancel, log: &Logger) -> master::Hand
                     env: request.env,
                     pty: request.pty,
                     resize: Some(resize),
+                    predict: None,
+                    roam: None,
                 },
                 stdio,
                 session_cancel,

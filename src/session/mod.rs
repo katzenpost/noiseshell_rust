@@ -5,14 +5,17 @@
 //! [`crate::sessionfsm`].
 
 mod client;
+mod echo;
 mod fdio;
+mod predict;
 mod server;
 mod spawn;
 
 use std::time::Duration;
 
-pub use client::{Request, Stdio, run};
+pub use client::{Request, Roam, Stdio, run};
 pub use fdio::Blocking;
+pub use predict::{PING_INTERVAL, PORT_HOP_INTERVAL};
 pub use server::{ServerOptions, serve};
 
 use crate::mux;
