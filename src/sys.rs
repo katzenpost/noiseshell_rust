@@ -332,3 +332,37 @@ impl StopSignals {
 unsafe impl Send for StopSignals {}
 // SAFETY: as above; wait only reads the set.
 unsafe impl Sync for StopSignals {}
+
+/// Makes the child `cmd` starts the leader of a new session with its
+/// stdin (a pty slave) as the controlling terminal: `setsid` and
+/// `TIOCSCTTY` between fork and exec.
+pub fn session_leader_on_spawn(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the forked child before exec and makes
+    // only the setsid and ioctl(TIOCSCTTY) system calls (rustix issues them
+    // directly): async-signal-safe, no allocation, no locks.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid()?;
+            rustix::process::ioctl_tiocsctty(rustix::stdio::stdin())?;
+            Ok(())
+        });
+    }
+}
+
+/// A duplicate of a descriptor number the process was handed (as with
+/// `--passphrase-fd`); the original stays open.
+///
+/// # Errors
+///
+/// Returns `EBADF` for a negative or closed descriptor.
+pub fn dup_inherited(fd: i32) -> io::Result<std::os::fd::OwnedFd> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: the descriptor is borrowed only for fcntl, which checks it
+    // is open (EBADF otherwise), and for dup; nothing closes it here.
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::fcntl_getfd(borrowed)?;
+    Ok(rustix::io::dup(borrowed)?)
+}

@@ -19,6 +19,7 @@ fn go_bodies() -> Vec<(&'static str, Body)> {
                 rows: 24,
                 x_pixels: 640,
                 y_pixels: 480,
+                modes: Default::default(),
             }),
         ),
         (
@@ -29,6 +30,27 @@ fn go_bodies() -> Vec<(&'static str, Body)> {
                 rows: 24,
                 x_pixels: 0,
                 y_pixels: 0,
+                modes: Default::default(),
+            }),
+        ),
+        (
+            "pty_modes",
+            Body::Pty(Pty {
+                term: "xterm".into(),
+                cols: 80,
+                rows: 24,
+                x_pixels: 0,
+                y_pixels: 0,
+                modes: [
+                    (1, 3),
+                    (3, 127),
+                    (53, 1),
+                    (72, 0),
+                    (128, 38400),
+                    (129, 38400),
+                ]
+                .into_iter()
+                .collect(),
             }),
         ),
         (

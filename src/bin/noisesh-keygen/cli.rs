@@ -193,8 +193,20 @@ pub struct OutputArgs {
 #[derive(Debug, Subcommand)]
 pub enum HostCommand {
     /// Record a server's host line as a known-hosts entry and protocol file.
+    ///
+    /// add parses the line a server operator publishes (noiseshd prints it at
+    /// start), pins the host key in $XDG_CONFIG_HOME/noisesh/known_hosts.toml
+    /// under host:port, and writes the protocol instance to
+    /// $XDG_CONFIG_HOME/noisesh/protocols/<name>.toml unless an identical file
+    /// is already there. A [[host]] entry naming that protocol then connects.
+    /// "-" reads the host line from stdin instead: a Classic McEliece host key
+    /// makes the line about 2 MB, more than one command-line argument may
+    /// hold.
     Add {
-        /// noisesh://host:port/#proto=...&key=...
+        /// noisesh://host:port/#proto=...&key=..., or - for stdin.
         line: String,
+        /// Name of the protocol file to write.
+        #[arg(long, default_value = "default")]
+        name: String,
     },
 }

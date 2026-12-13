@@ -1,0 +1,349 @@
+//! The plain TCP transport, for networks where UDP is blocked, and the
+//! server side of `socks` (a listener on loopback or a unix socket that
+//! tord forwards onion streams into). It is a bare stream: no binding,
+//! channels multiplexed in band.
+//!
+//! Listen addresses are `tcp:host:port` or `unix:/path`; dial addresses
+//! are those or a bare `host:port`.
+
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs};
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Duration;
+
+use rustix::event::{PollFd, PollFlags, poll};
+
+use super::{Caps, Conn, Error, Listener, Options, Transport, listener_closed};
+use crate::mux;
+
+/// The prefix of a TCP listen (or dial) address.
+pub const SCHEME_TCP: &str = "tcp:";
+/// The prefix of a unix socket address.
+pub const SCHEME_UNIX: &str = "unix:";
+/// The RTT hint of a direct TCP path.
+pub const RTT_HINT: Duration = Duration::from_millis(10);
+
+/// Where an address points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Address {
+    /// A TCP `host:port`.
+    Tcp(String),
+    /// A unix socket path.
+    Unix(PathBuf),
+}
+
+/// Maps an address to its network: `tcp:` and `unix:` prefixes, and TCP
+/// for a bare `host:port` (the dial addresses of `[[host]]` entries).
+///
+/// # Errors
+///
+/// Returns [`Error::Address`] for an empty address after the prefix.
+pub fn split_address(address: &str) -> Result<Address, Error> {
+    let parsed = if let Some(rest) = address.strip_prefix(SCHEME_TCP) {
+        Address::Tcp(rest.to_string())
+    } else if let Some(rest) = address.strip_prefix(SCHEME_UNIX) {
+        Address::Unix(PathBuf::from(rest))
+    } else {
+        Address::Tcp(address.to_string())
+    };
+    let empty = match &parsed {
+        Address::Tcp(a) => a.is_empty(),
+        Address::Unix(p) => p.as_os_str().is_empty(),
+    };
+    if empty {
+        return Err(Error::Address(format!(
+            "tcp: address must be tcp:host:port or unix:/path: {address:?}"
+        )));
+    }
+    Ok(parsed)
+}
+
+/// The registered constructor; the options are unused.
+///
+/// # Errors
+///
+/// Never fails.
+pub fn new(_options: &Options) -> Result<Box<dyn Transport>, Error> {
+    Ok(Box::new(Tcp))
+}
+
+/// Dials and listens on TCP and unix sockets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tcp;
+
+/// Connects to a TCP `host:port`, trying each resolved address in turn.
+pub(crate) fn connect_tcp(address: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{address}: no addresses"));
+    for addr in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+impl Transport for Tcp {
+    fn dial(&self, address: &str, timeout: Duration) -> Result<Conn, Error> {
+        let socket = match split_address(address)? {
+            Address::Tcp(a) => Socket::Tcp(connect_tcp(&a, timeout)?),
+            Address::Unix(p) => Socket::Unix(UnixStream::connect(p)?),
+        };
+        Ok(Conn::Stream(Stream::new(
+            socket,
+            Caps {
+                rtt_hint: RTT_HINT,
+                record_size_hint: 0,
+            },
+        )?))
+    }
+
+    fn listen(&self, address: &str) -> Result<Box<dyn Listener>, Error> {
+        let (socket, path) = match split_address(address)? {
+            Address::Tcp(a) => (ListenSocket::Tcp(TcpListener::bind(a)?), None),
+            Address::Unix(p) => (ListenSocket::Unix(UnixListener::bind(&p)?), Some(p)),
+        };
+        match &socket {
+            ListenSocket::Tcp(l) => l.set_nonblocking(true)?,
+            ListenSocket::Unix(l) => l.set_nonblocking(true)?,
+        }
+        let (wake_read, wake_write) = rustix::pipe::pipe().map_err(io::Error::from)?;
+        Ok(Box::new(StreamListener {
+            socket,
+            path,
+            wake_read,
+            wake_write: Mutex::new(Some(wake_write)),
+        }))
+    }
+}
+
+/// A connected socket.
+#[derive(Debug)]
+pub enum Socket {
+    /// TCP.
+    Tcp(TcpStream),
+    /// A unix stream socket.
+    Unix(UnixStream),
+}
+
+impl Socket {
+    fn try_clone(&self) -> io::Result<Socket> {
+        Ok(match self {
+            Socket::Tcp(s) => Socket::Tcp(s.try_clone()?),
+            Socket::Unix(s) => Socket::Unix(s.try_clone()?),
+        })
+    }
+}
+
+/// A bare stream with its caps: what `tcp` and `socks` connections are.
+#[derive(Debug)]
+pub struct Stream {
+    socket: Socket,
+    caps: Caps,
+    remote: String,
+}
+
+impl Stream {
+    /// Wraps a connected socket, in blocking mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error.
+    pub fn new(socket: Socket, caps: Caps) -> io::Result<Stream> {
+        let remote = match &socket {
+            Socket::Tcp(s) => {
+                s.set_nonblocking(false)?;
+                s.set_nodelay(true)?;
+                s.peer_addr().map(|a| a.to_string()).unwrap_or_default()
+            }
+            Socket::Unix(s) => {
+                s.set_nonblocking(false)?;
+                s.peer_addr()
+                    .ok()
+                    .and_then(|a| a.as_pathname().map(|p| p.display().to_string()))
+                    .unwrap_or_else(|| "unix".to_string())
+            }
+        };
+        Ok(Stream {
+            socket,
+            caps,
+            remote,
+        })
+    }
+
+    /// The peer's address.
+    #[must_use]
+    pub fn remote_addr(&self) -> String {
+        self.remote.clone()
+    }
+
+    /// Bounds reads and writes; none clears the bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns the operating system's error.
+    pub fn set_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
+        match &self.socket {
+            Socket::Tcp(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+            Socket::Unix(s) => {
+                s.set_read_timeout(timeout)?;
+                s.set_write_timeout(timeout)
+            }
+        }
+    }
+}
+
+impl Read for Stream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match &mut self.socket {
+            Socket::Tcp(s) => s.read(buf),
+            Socket::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match &mut self.socket {
+            Socket::Tcp(s) => s.write(buf),
+            Socket::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl mux::Conn for Stream {
+    fn try_clone(&self) -> io::Result<Box<dyn mux::Conn>> {
+        Ok(Box::new(Stream {
+            socket: self.socket.try_clone()?,
+            caps: self.caps,
+            remote: self.remote.clone(),
+        }))
+    }
+
+    fn shutdown(&self) -> io::Result<()> {
+        match &self.socket {
+            Socket::Tcp(s) => s.shutdown(Shutdown::Both),
+            Socket::Unix(s) => s.shutdown(Shutdown::Both),
+        }
+    }
+
+    fn caps(&self) -> Caps {
+        self.caps
+    }
+}
+
+#[derive(Debug)]
+enum ListenSocket {
+    Tcp(TcpListener),
+    Unix(UnixListener),
+}
+
+/// A TCP or unix listener whose `accept` waits in `poll` on the socket and
+/// a wake pipe, so `close` from another thread ends it on every platform.
+#[derive(Debug)]
+struct StreamListener {
+    socket: ListenSocket,
+    path: Option<PathBuf>,
+    wake_read: OwnedFd,
+    wake_write: Mutex<Option<OwnedFd>>,
+}
+
+impl StreamListener {
+    fn closed(&self) -> bool {
+        self.wake_write.lock().map_or(true, |w| w.is_none())
+    }
+
+    fn try_accept(&self) -> io::Result<Socket> {
+        Ok(match &self.socket {
+            ListenSocket::Tcp(l) => Socket::Tcp(l.accept()?.0),
+            ListenSocket::Unix(l) => Socket::Unix(l.accept()?.0),
+        })
+    }
+}
+
+impl Listener for StreamListener {
+    fn accept(&self) -> Result<Conn, Error> {
+        loop {
+            if self.closed() {
+                return Err(listener_closed());
+            }
+            let ready = {
+                let socket_fd = match &self.socket {
+                    ListenSocket::Tcp(l) => l.as_fd(),
+                    ListenSocket::Unix(l) => l.as_fd(),
+                };
+                let mut fds = [
+                    PollFd::new(&socket_fd, PollFlags::IN),
+                    PollFd::new(&self.wake_read, PollFlags::IN),
+                ];
+                match poll(&mut fds, None) {
+                    Ok(_) => {}
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(e) => return Err(Error::Io(e.into())),
+                }
+                !fds[1].revents().is_empty()
+            };
+            if ready || self.closed() {
+                return Err(listener_closed());
+            }
+            match self.try_accept() {
+                Ok(socket) => {
+                    return Ok(Conn::Stream(Stream::new(
+                        socket,
+                        Caps {
+                            rtt_hint: RTT_HINT,
+                            record_size_hint: 0,
+                        },
+                    )?));
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => return Err(Error::Io(e)),
+            }
+        }
+    }
+
+    fn addr(&self) -> String {
+        match &self.socket {
+            ListenSocket::Tcp(l) => l
+                .local_addr()
+                .map(|a| format!("{SCHEME_TCP}{a}"))
+                .unwrap_or_default(),
+            ListenSocket::Unix(_) => self
+                .path
+                .as_ref()
+                .map(|p| format!("{SCHEME_UNIX}{}", p.display()))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn close(&self) {
+        let writer = self.wake_write.lock().ok().and_then(|mut w| w.take());
+        if writer.is_some()
+            && let Some(path) = &self.path
+        {
+            let _ = std::fs::remove_file(path);
+        }
+        // Dropping the write end makes the read end readable (EOF).
+        drop(writer);
+    }
+}
+
+impl Drop for StreamListener {
+    fn drop(&mut self) {
+        self.close();
+    }
+}

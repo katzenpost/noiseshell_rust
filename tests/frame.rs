@@ -251,3 +251,54 @@ fn decoder_limits_match_go() {
     assert!(Frame::decode(&array(16)).is_ok());
     assert!(Frame::decode(&array(17)).is_err());
 }
+
+#[test]
+fn hello_matches_go_byte_for_byte() {
+    let vectors: serde_json::Value =
+        serde_json::from_str(&common::testdata("frames.json")).unwrap();
+    for user in ["d", "user-with-a-long-name"] {
+        let want = common::named_hex(&vectors["hello"], user);
+        let hello = noisesh::noise::Hello {
+            user: user.to_string(),
+        };
+        assert_eq!(hex::encode(hello.encode().unwrap()), hex::encode(&want));
+        assert_eq!(noisesh::noise::Hello::decode(&want).unwrap(), hello);
+    }
+    // The spec's own vector.
+    assert_eq!(
+        noisesh::noise::Hello {
+            user: "d".to_string()
+        }
+        .encode()
+        .unwrap(),
+        [0xa1, 0x00, 0x61, 0x64]
+    );
+}
+
+#[test]
+fn hello_is_strict() {
+    use noisesh::noise::{Hello, MAX_USER_LEN};
+    for bad in [
+        &b""[..],
+        &[0xa0],                               // no user
+        &[0xa1, 0x00, 0x60],                   // empty user
+        &[0xa1, 0x01, 0x61, 0x64],             // unknown key
+        &[0xa2, 0x00, 0x61, 0x64, 0x01, 0x00], // extra key
+        &[0xa1, 0x00, 0x41, 0x64],             // bytes, not text
+        &[0xa1, 0x00, 0x61, 0x64, 0x00],       // trailing byte
+    ] {
+        assert!(Hello::decode(bad).is_err(), "{bad:02x?}");
+    }
+    let long = Hello {
+        user: "x".repeat(MAX_USER_LEN + 1),
+    };
+    assert!(long.encode().is_err());
+    let max = Hello {
+        user: "x".repeat(MAX_USER_LEN),
+    };
+    assert_eq!(Hello::decode(&max.encode().unwrap()).unwrap(), max);
+    assert_eq!(
+        Hello { user: "d".into() }.payloads().unwrap()[0],
+        Vec::<u8>::new()
+    );
+}

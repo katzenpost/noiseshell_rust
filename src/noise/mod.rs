@@ -12,12 +12,14 @@
 //! The local static key is a [`StaticKey`](crate::agent::StaticKey): the
 //! handshake asks it for DH or decapsulation and never holds the private
 //! key. The result is a [`Session`] with the stream-0 cipher states; other
-//! streams' keys come from [`Session::stream_cipher`].
+//! streams' keys come from [`Session::stream_cipher`]. The initiator's
+//! first encrypted payload is the [`Hello`].
 
 mod cipher;
 mod cipher_state;
 mod handshake;
 mod hash;
+mod hello;
 mod pattern;
 mod record;
 mod session;
@@ -30,6 +32,7 @@ use crate::protocol::Protocol;
 
 pub use cipher_state::CipherState;
 pub use handshake::Handshake;
+pub use hello::{HELLO_MESSAGE_INDEX, Hello, HelloError, MAX_USER_LEN};
 pub use record::{read_record, run, write_record};
 pub use session::{Direction, Session, derive_stream_key};
 

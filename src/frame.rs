@@ -11,11 +11,12 @@ const MAX_OVERHEAD: usize = 256;
 pub const MAX_FRAME_SIZE: usize = MAX_PAYLOAD + MAX_OVERHEAD;
 
 /// The decoder limits of one frame: envelope, body and params with some
-/// slack.
+/// slack. `max_map_pairs` must hold a pty request's modes map (about fifty
+/// RFC 4254 opcodes).
 pub const LIMITS: Limits = Limits {
     max_depth: 8,
     max_array_len: 16,
-    max_map_pairs: 32,
+    max_map_pairs: 128,
 };
 
 const KEY_KIND: u64 = 0;

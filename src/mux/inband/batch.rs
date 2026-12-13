@@ -5,9 +5,9 @@ use crate::frame::{self, Frame, MAX_FRAME_SIZE};
 use crate::mux::Error;
 
 /// The most frames one record may carry.
-pub(super) const MAX_FRAMES_PER_RECORD: usize = 16384;
+pub(crate) const MAX_FRAMES_PER_RECORD: usize = 16384;
 /// The longest array head a batch needs (a two-byte count).
-pub(super) const ARRAY_HEADER_MAX: usize = 3;
+pub(crate) const ARRAY_HEADER_MAX: usize = 3;
 const MAJOR_ARRAY: u8 = 4;
 
 /// Go decodes a record as one value under the frame limits, so the batch
@@ -18,7 +18,7 @@ const ITEM_LIMITS: Limits = Limits {
 };
 
 /// The array head followed by the already-encoded frames.
-pub(super) fn encode(items: &[Vec<u8>]) -> Vec<u8> {
+pub(crate) fn encode(items: &[Vec<u8>]) -> Vec<u8> {
     let mut out = Vec::with_capacity(ARRAY_HEADER_MAX + items.iter().map(Vec::len).sum::<usize>());
     cbor::write_head(&mut out, MAJOR_ARRAY, items.len() as u64);
     for item in items {
@@ -28,7 +28,7 @@ pub(super) fn encode(items: &[Vec<u8>]) -> Vec<u8> {
 }
 
 /// Splits a record's plaintext into frames, each strictly decoded.
-pub(super) fn decode(plaintext: &[u8]) -> Result<Vec<Frame>, Error> {
+pub(crate) fn decode(plaintext: &[u8]) -> Result<Vec<Frame>, Error> {
     let violation = |e: &dyn std::fmt::Display| Error::Protocol(format!("record batch: {e}"));
     let mut reader = Reader::new(plaintext);
     let count = reader

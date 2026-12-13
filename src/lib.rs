@@ -29,19 +29,32 @@ compile_error!(
 );
 
 pub mod agent;
+pub mod cancel;
 pub mod cbor;
+pub mod chanfsm;
 pub mod channel;
 pub mod config;
+pub mod conn;
 pub mod filemode;
 pub mod frame;
+pub mod hostline;
 pub mod keyfile;
+pub mod log;
+pub mod master;
 pub mod mux;
+pub mod netaddr;
 pub mod noise;
 pub mod protocol;
 mod random;
 pub mod schemes;
+pub mod session;
+pub mod sessionfsm;
+pub mod sshcompat;
 pub mod sys;
+pub mod term;
+pub mod transport;
 pub mod unixsock;
+pub mod user;
 
 /// Compiles only if `T` wipes itself on drop: the tests pass each field
 /// that holds a secret, so a field changed to a plain buffer fails to

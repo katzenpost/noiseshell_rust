@@ -2,12 +2,12 @@
 //! typed CBOR bodies of session requests (spec section 4), and the registry
 //! that routes a peer's open to the code for its type.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use crate::cbor::{self, IntMap, Value};
 use crate::frame::{self, Params};
-use crate::mux::inband::Incoming;
+use crate::mux::Incoming;
 use crate::mux::{self, OPEN_ERR_REFUSED, OPEN_ERR_UNKNOWN_TYPE};
 
 /// An interactive or command session.
@@ -105,7 +105,8 @@ pub enum Body {
     ExitSignal(ExitSignal),
 }
 
-/// Asks for a pseudo-terminal. Terminal modes are phase 2.
+/// Asks for a pseudo-terminal. Modes are RFC 4254 section 8 terminal
+/// modes, opcode to value; absent means the server's defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Pty {
     /// The `TERM` value.
@@ -118,6 +119,8 @@ pub struct Pty {
     pub x_pixels: u32,
     /// Height in pixels; 0 is left out.
     pub y_pixels: u32,
+    /// Terminal modes, opcode to value; empty is left out.
+    pub modes: BTreeMap<u8, u32>,
 }
 
 /// Sets one environment variable for the session.
@@ -202,6 +205,13 @@ impl Body {
         }
     }
 
+    /// The body as a CBOR map, for embedding in other messages (the
+    /// connection master's request).
+    #[must_use]
+    pub fn to_value(&self) -> Value {
+        IntMap::build(self.fields())
+    }
+
     /// The map fields; zero optional fields are left out, as Go's
     /// `omitempty` does.
     fn fields(&self) -> Vec<(u64, Value)> {
@@ -213,6 +223,14 @@ impl Body {
                 fields.push((2, uint(p.rows)));
                 push_nonzero(&mut fields, 3, p.x_pixels);
                 push_nonzero(&mut fields, 4, p.y_pixels);
+                if !p.modes.is_empty() {
+                    let modes = p
+                        .modes
+                        .iter()
+                        .map(|(op, v)| (Value::Integer(i128::from(*op)), uint(*v)))
+                        .collect();
+                    fields.push((5, Value::Map(modes)));
+                }
             }
             Body::Env(e) => {
                 fields.push((0, text(&e.name)));
@@ -272,7 +290,7 @@ fn key_count(kind: &str) -> Option<u64> {
         REQUEST_ENV => 2,
         REQUEST_EXIT_SIGNAL => 3,
         REQUEST_WINCH => 4,
-        REQUEST_PTY => 5,
+        REQUEST_PTY => 6,
         _ => return None,
     };
     Some(count)
@@ -292,6 +310,7 @@ fn decode_body(kind: &str, key_count: u64, params: &[u8]) -> Result<Body, cbor::
             rows: f.u32(2)?,
             x_pixels: f.u32(3)?,
             y_pixels: f.u32(4)?,
+            modes: decode_modes(f.take(5))?,
         }),
         REQUEST_ENV => Body::Env(Env {
             name: f.text(0)?,
@@ -318,6 +337,33 @@ fn decode_body(kind: &str, key_count: u64, params: &[u8]) -> Result<Body, cbor::
         other => return Err(cbor::Error::Malformed(format!("no body for {other:?}"))),
     };
     Ok(body)
+}
+
+/// Decodes a pty request's modes map: opcodes that fit a byte and values
+/// that fit 32 bits, as Go's `map[uint8]uint32` does.
+fn decode_modes(value: Option<Value>) -> Result<BTreeMap<u8, u32>, cbor::Error> {
+    let mut modes = BTreeMap::new();
+    let pairs = match value {
+        None => return Ok(modes),
+        Some(Value::Map(pairs)) => pairs,
+        Some(_) => return Err(modes_type()),
+    };
+    for (op, v) in pairs {
+        let (Value::Integer(op), Value::Integer(v)) = (op, v) else {
+            return Err(modes_type());
+        };
+        let op = u8::try_from(op).map_err(|_| cbor::Error::OutOfRange("5".to_string()))?;
+        let v = u32::try_from(v).map_err(|_| cbor::Error::OutOfRange("5".to_string()))?;
+        modes.insert(op, v);
+    }
+    Ok(modes)
+}
+
+fn modes_type() -> cbor::Error {
+    cbor::Error::WrongType {
+        field: "5".to_string(),
+        expected: "map of unsigned integers",
+    }
 }
 
 fn text(s: &str) -> Value {
@@ -369,7 +415,8 @@ impl Registry {
     ///
     /// Returns [`Error::UnknownType`] for an unknown type and the opener's
     /// error otherwise.
-    pub fn serve(&self, incoming: Incoming) -> Result<(), Error> {
+    pub fn serve(&self, incoming: impl Into<Incoming>) -> Result<(), Error> {
+        let incoming = incoming.into();
         let channel_type = incoming.channel_type().to_string();
         if let Some(opener) = self.openers.get(&channel_type) {
             return opener(incoming);

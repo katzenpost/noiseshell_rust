@@ -19,7 +19,7 @@
 //!
 //! [`Mutex`]: std::sync::Mutex
 
-mod batch;
+pub(crate) mod batch;
 mod channel;
 mod receiver;
 mod sender;
@@ -250,6 +250,12 @@ impl Mux {
     /// Ends the connection; every channel fails with [`Error::Closed`].
     pub fn close(&self) {
         self.shared.fail(Error::Closed);
+    }
+
+    /// Why the connection ended, once it has.
+    #[must_use]
+    pub fn closed(&self) -> Option<Error> {
+        self.shared.lock().closed.clone()
     }
 
     /// How many channels this side still tracks, including ones waiting

@@ -300,8 +300,20 @@ impl State {
                 self.enqueue_credit(credit)?;
             }
             Frame::Credit { ch, bytes } => self.peer_channel(ch)?.add_credit(bytes)?,
-            Frame::Eof { ch } => self.peer_channel(ch)?.peer_eof = true,
-            Frame::Eor { ch } => self.peer_channel(ch)?.peer_eor = true,
+            Frame::Eof { ch } => {
+                let channel = self.peer_channel(ch)?;
+                if channel.peer_eof {
+                    return Err(Error::Protocol("a second eof".to_string()));
+                }
+                channel.peer_eof = true;
+            }
+            Frame::Eor { ch } => {
+                let channel = self.peer_channel(ch)?;
+                if channel.peer_eor {
+                    return Err(Error::Protocol("a second eor".to_string()));
+                }
+                channel.peer_eor = true;
+            }
             Frame::Close { ch } => {
                 let channel = self.peer_channel(ch)?;
                 channel.peer_closed = true;
@@ -466,6 +478,9 @@ impl ChannelState {
         bytes: &[u8],
         window: u32,
     ) -> Result<Option<Frame>, Error> {
+        if self.peer_eof {
+            return Err(Error::Protocol("data after the peer's eof".to_string()));
+        }
         let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
         if len > self.recv_window {
             return Err(Error::Protocol(format!(

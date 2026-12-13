@@ -4,7 +4,10 @@
 
 use std::path::PathBuf;
 
+pub mod e2e;
 pub mod filemode;
+pub mod scenarios;
+pub mod socks5;
 
 /// Reads a file under `testdata/`.
 pub fn testdata(name: &str) -> String {
@@ -103,4 +106,62 @@ pub fn static_key(protocol: &Protocol) -> StaticKey {
 pub fn static_key_from(protocol: &Protocol, private: &[u8]) -> StaticKey {
     let key = Key::from_private(key_kind(protocol), protocol.scheme_name(), private).unwrap();
     agent::soft_key(&key).unwrap()
+}
+
+use std::thread;
+use std::time::Duration;
+
+use noisesh::mux::Mux;
+use noisesh::noise::{self, Handshake};
+use noisesh::transport::{self, Conn, Options};
+
+/// Runs an XX handshake between two connected transport ends and starts a
+/// mux on each; `a` is the initiator.
+pub fn handshake_muxes(mut a: Conn, mut b: Conn) -> (Mux, Mux) {
+    let protocol = protocol("Noise_XX_x25519_ChaChaPoly_BLAKE2b");
+    let (ka, kb) = (static_key(&protocol), static_key(&protocol));
+    let (ba, bb) = (a.binding().to_vec(), b.binding().to_vec());
+    let (sa, sb) = thread::scope(|s| {
+        let pa = protocol.clone();
+        let ta = s.spawn(move || {
+            let h = Handshake::initiator(&pa, ka, None, &ba).unwrap();
+            let session = noise::run(h, &mut a, &[]).unwrap().0;
+            (a, session)
+        });
+        let h = Handshake::responder(&protocol, kb, &bb).unwrap();
+        let session = noise::run(h, &mut b, &[]).unwrap().0;
+        (ta.join().unwrap(), (b, session))
+    });
+    (sa.0.into_mux(sa.1).unwrap(), sb.0.into_mux(sb.1).unwrap())
+}
+
+/// Two muxes over a QUIC loopback connection (native streams). The
+/// listener is leaked: closing it would close the connection.
+pub fn native_pair() -> (Mux, Mux) {
+    let tr = transport::quic::new(&Options::default()).unwrap();
+    let listener: &'static dyn transport::Listener = Box::leak(tr.listen("127.0.0.1:0").unwrap());
+    let addr = listener.addr();
+    let (client, server) = thread::scope(|s| {
+        let server = s.spawn(|| listener.accept().unwrap());
+        (
+            tr.dial(&addr, Duration::from_secs(10)).unwrap(),
+            server.join().unwrap(),
+        )
+    });
+    handshake_muxes(client, server)
+}
+
+/// Two muxes over a TCP loopback connection (in band).
+pub fn inband_pair() -> (Mux, Mux) {
+    let tr = transport::tcp::new(&Options::default()).unwrap();
+    let listener = tr.listen("tcp:127.0.0.1:0").unwrap();
+    let addr = listener.addr();
+    let (client, server) = thread::scope(|s| {
+        let server = s.spawn(|| listener.accept().unwrap());
+        (
+            tr.dial(&addr, Duration::from_secs(10)).unwrap(),
+            server.join().unwrap(),
+        )
+    });
+    handshake_muxes(client, server)
 }
