@@ -1079,7 +1079,11 @@ fn server_refuses_foreign_peer() {
 /// The client never talks to an agent running as another uid.
 #[test]
 fn check_peer_refuses_other_uid() {
-    let (a, _b) = UnixStream::pair().unwrap();
+    let dir = short_dir();
+    let path = dir.path().join("peer.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let a = UnixStream::connect(&path).unwrap();
+    let (_b, _) = listener.accept().unwrap();
     let own = noisesh::sys::uid();
     noisesh::unixsock::check_peer(&a, own).unwrap();
     assert!(matches!(

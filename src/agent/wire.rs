@@ -771,9 +771,15 @@ impl Fields {
     /// A byte string moved, without a copy, into a box wiped on drop.
     fn secret(&mut self, key: u64) -> Result<SecretSlice<u8>, Error> {
         let mut bytes = self.bytes(key)?;
-        // The decoder allocates byte strings exactly; shrinking is a no-op
-        // and boxing does not reallocate.
-        bytes.shrink_to_fit();
+        // The decoder allocates byte strings exactly, so boxing does not
+        // reallocate; should it not have, the bytes are copied to an exact
+        // allocation and the original wiped, rather than left behind by a
+        // reallocation.
+        if bytes.capacity() != bytes.len() {
+            let exact = bytes.to_vec();
+            bytes.zeroize();
+            bytes = exact;
+        }
         Ok(SecretSlice::from(bytes))
     }
 

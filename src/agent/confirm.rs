@@ -15,10 +15,17 @@ use std::time::Instant;
 
 use crate::sys;
 
-/// Shown on the terminal for a confirm key: the key fingerprint, the
-/// destination and the operation.
-pub const PROMPT_FORMAT: &str =
-    "noisesh-agent: allow use of key {fingerprint} for {dest} ({op})? (yes/no) ";
+/// The prompt shown on the terminal for a confirm key: the key
+/// fingerprint, the destination (or `(unspecified)`) and the operation.
+#[must_use]
+pub fn prompt(fingerprint: &str, dest: &str, op: &str) -> String {
+    let dest = if dest.is_empty() {
+        "(unspecified)"
+    } else {
+        dest
+    };
+    format!("noisesh-agent: allow use of key {fingerprint} for {dest} ({op})? (yes/no) ")
+}
 /// Follows a prompt whose answer no longer counts.
 pub const EXPIRED: &str = "\n(no answer in time: refused)\n";
 /// The only affirmative answer.
@@ -166,16 +173,7 @@ impl TtyConfirmer {
     ) -> io::Result<bool> {
         let mut tty = (self.open)()?;
         tty.discard_input()?;
-        let dest = if dest.is_empty() {
-            "(unspecified)"
-        } else {
-            dest
-        };
-        let prompt = PROMPT_FORMAT
-            .replace("{fingerprint}", fingerprint)
-            .replace("{dest}", dest)
-            .replace("{op}", op);
-        tty.write_all(prompt.as_bytes())?;
+        tty.write_all(prompt(fingerprint, dest, op).as_bytes())?;
         tty.flush()?;
         match read_line(&mut *tty, deadline) {
             Ok(line) => Ok(line.trim() == YES),
