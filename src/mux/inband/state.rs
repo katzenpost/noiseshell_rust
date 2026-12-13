@@ -546,6 +546,7 @@ impl State {
                     )));
                 }
             },
+            Frame::Refused => return Err(Error::Refused),
             Frame::Ping => self.enqueue(&Frame::Pong)?,
             Frame::Pong => self.pongs += 1,
             Frame::EchoAck {

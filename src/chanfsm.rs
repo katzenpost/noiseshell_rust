@@ -299,6 +299,7 @@ fn frame_name(kind: Kind) -> &'static str {
         Kind::Ping => "ping",
         Kind::Pong => "pong",
         Kind::EchoAck => "echo_ack",
+        Kind::Refused => "refused",
     }
 }
 

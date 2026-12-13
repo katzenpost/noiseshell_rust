@@ -116,6 +116,9 @@ pub enum Error {
     /// The channel or the mux is closed.
     #[error("mux: closed")]
     Closed,
+    /// The server sent `refused`: it did not authorize this client.
+    #[error("mux: authentication refused by the server")]
+    Refused,
     /// The peer sent `eor`: it reads no more.
     #[error("mux: peer will read no more (eor)")]
     PeerStoppedReading,

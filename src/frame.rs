@@ -82,6 +82,8 @@ pub enum Kind {
     Pong = 16,
     /// [`Frame::EchoAck`].
     EchoAck = 17,
+    /// [`Frame::Refused`].
+    Refused = 18,
 }
 
 /// One frame. `ch` is always the recipient's channel id, except in
@@ -211,6 +213,11 @@ pub enum Frame {
         /// The data bytes the sender queued on the channel before it.
         output_offset: u64,
     },
+    /// The server's only post-handshake message to a client it does not
+    /// authorize: the connection ends after it. It carries no reason on
+    /// purpose, so a probe learns neither whether the account exists nor
+    /// which key would have been accepted.
+    Refused,
 }
 
 impl Kind {
@@ -233,6 +240,7 @@ impl Kind {
             15 => Kind::Ping,
             16 => Kind::Pong,
             17 => Kind::EchoAck,
+            18 => Kind::Refused,
             _ => return None,
         };
         Some(kind)
@@ -241,7 +249,7 @@ impl Kind {
     /// How many body keys the kind defines (keys are 0 up to this).
     fn key_count(self) -> u64 {
         match self {
-            Kind::Rekey | Kind::Ping | Kind::Pong => 0,
+            Kind::Rekey | Kind::Ping | Kind::Pong | Kind::Refused => 0,
             Kind::Eof | Kind::Eor | Kind::Close => 1,
             Kind::Data | Kind::Stderr | Kind::Credit => 2,
             Kind::OpenOk | Kind::OpenErr | Kind::Global | Kind::GlobalReply | Kind::EchoAck => 3,
@@ -272,6 +280,7 @@ impl Frame {
             Frame::Ping => Kind::Ping,
             Frame::Pong => Kind::Pong,
             Frame::EchoAck { .. } => Kind::EchoAck,
+            Frame::Refused => Kind::Refused,
         }
     }
 
@@ -381,6 +390,7 @@ impl Frame {
             Kind::Rekey => Frame::Rekey,
             Kind::Ping => Frame::Ping,
             Kind::Pong => Frame::Pong,
+            Kind::Refused => Frame::Refused,
             Kind::EchoAck => Frame::EchoAck {
                 ch: f.u32(0)?,
                 input_seq: f.u64(1)?,
@@ -451,7 +461,7 @@ impl Frame {
                 vec![(0, uint32(*id)), (1, Value::Bool(*ok))],
                 Some((2, params)),
             ),
-            Frame::Rekey | Frame::Ping | Frame::Pong => (vec![], None),
+            Frame::Rekey | Frame::Ping | Frame::Pong | Frame::Refused => (vec![], None),
             Frame::EchoAck {
                 ch,
                 input_seq,
