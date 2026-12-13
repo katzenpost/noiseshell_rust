@@ -214,6 +214,17 @@ fn server_config() -> Result<quinn::ServerConfig, Error> {
 /// a 1.3 MiB Classic McEliece handshake message overruns default buffers
 /// (42 KiB on FreeBSD) and stalls in retransmissions.
 fn endpoint(server: Option<quinn::ServerConfig>, local: SocketAddr) -> io::Result<Endpoint> {
+    Endpoint::new(
+        quinn::EndpointConfig::default(),
+        server,
+        udp_socket(local)?,
+        Arc::new(quinn::TokioRuntime),
+    )
+}
+
+/// A UDP socket bound to `local` with its buffers raised as quic-go
+/// raises them.
+fn udp_socket(local: SocketAddr) -> io::Result<std::net::UdpSocket> {
     let socket = std::net::UdpSocket::bind(local)?;
     for set in [
         rustix::net::sockopt::set_socket_recv_buffer_size,
@@ -224,12 +235,95 @@ fn endpoint(server: Option<quinn::ServerConfig>, local: SocketAddr) -> io::Resul
             size /= 2;
         }
     }
-    Endpoint::new(
+    Ok(socket)
+}
+
+/// A dialing endpoint whose socket is [`Watched`], so a later migration
+/// can tell when a path works and go back to this socket if it does not.
+/// Call within the runtime's context.
+fn client_endpoint(local: SocketAddr) -> io::Result<(Endpoint, Arc<Watched>)> {
+    let socket = Watched::wrap(udp_socket(local)?)?;
+    let endpoint = Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
-        server,
-        socket,
+        None,
+        Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>,
         Arc::new(quinn::TokioRuntime),
-    )
+    )?;
+    Ok((endpoint, socket))
+}
+
+/// A UDP socket that notes when a datagram first arrives on it: the sign
+/// that the path through it works (a migration's probe).
+#[derive(Debug)]
+struct Watched {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    heard: AtomicBool,
+    arrived: Notify,
+}
+
+impl Watched {
+    /// Wraps a socket for quinn; call within the runtime's context.
+    fn wrap(socket: std::net::UdpSocket) -> io::Result<Arc<Watched>> {
+        let inner = quinn::Runtime::wrap_udp_socket(&quinn::TokioRuntime, socket)?;
+        Ok(Arc::new(Watched {
+            inner,
+            heard: AtomicBool::new(false),
+            arrived: Notify::new(),
+        }))
+    }
+
+    /// Waits until a datagram has arrived.
+    async fn heard(&self) {
+        loop {
+            let arrived = self.arrived.notified();
+            if self.heard.load(Ordering::Acquire) {
+                return;
+            }
+            arrived.await;
+        }
+    }
+}
+
+impl quinn::AsyncUdpSocket for Watched {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        Arc::clone(&self.inner).create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context<'_>,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        let polled = self.inner.poll_recv(cx, bufs, meta);
+        if let Poll::Ready(Ok(n)) = &polled
+            && *n > 0
+            && !self.heard.swap(true, Ordering::AcqRel)
+        {
+            self.arrived.notify_waiters();
+        }
+        polled
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
 }
 
 /// One address for `address`, as Go's `net.ResolveUDPAddr` picks it: the
@@ -263,31 +357,34 @@ pub struct Quic;
 
 impl Transport for Quic {
     /// `address` is `host:port`. Each dial has its own UDP socket and
-    /// endpoint, so phase 5 can add paths for roaming.
+    /// endpoint, so the connection can move to another socket (roaming,
+    /// [`Migrator`]).
     fn dial(&self, address: &str, timeout: Duration) -> Result<TransportConn, Error> {
         let rt = runtime()?;
         let remote = resolve(address)?;
-        let local: SocketAddr = if remote.is_ipv4() {
-            ([0, 0, 0, 0], 0).into()
-        } else {
-            ([0u16; 8], 0).into()
-        };
         let config = client_config()?;
-        let (endpoint, connecting) = {
+        let (endpoint, socket, connecting) = {
             // quinn spawns its drivers on the runtime it finds in context.
             let _context = rt.enter();
-            let endpoint = endpoint(None, local)?;
+            let (endpoint, socket) = client_endpoint(unspecified_for(remote))?;
             let connecting = endpoint
                 .connect_with(config, remote, &remote.ip().to_string())
                 .map_err(quic_error)?;
-            (endpoint, connecting)
+            (endpoint, socket, connecting)
         };
         let connection =
             block_on(rt, Some(timeout.min(HANDSHAKE_TIMEOUT)), connecting)?.map_err(|e| {
                 endpoint.close(VarInt::from_u32(CLOSE_CODE_NORMAL), CLOSE_REASON);
                 quic_error(e)
             })?;
-        let conn = Conn::new(rt, connection, Some(endpoint), true)?;
+        let mut conn = Conn::new(rt, connection, Some(endpoint.clone()), true)?;
+        conn.roaming = Some(Arc::new(Roaming {
+            rt,
+            endpoint,
+            connection: conn.connection.clone(),
+            socket: Mutex::new(socket),
+            closed: AtomicBool::new(false),
+        }));
         Ok(TransportConn::Quic(Box::new(conn)))
     }
 
@@ -399,6 +496,113 @@ pub struct Conn {
     binding: Vec<u8>,
     control: Mutex<Control>,
     timeout: Mutex<Option<Duration>>,
+    /// A dialed connection's socket and the means to move it.
+    roaming: Option<Arc<Roaming>>,
+}
+
+/// What a dialed connection needs to move to a new socket.
+struct Roaming {
+    rt: &'static Runtime,
+    endpoint: Endpoint,
+    connection: quinn::Connection,
+    /// The socket the connection sends from now; held while a
+    /// migration waits, so migrations do not overlap.
+    socket: Mutex<Arc<Watched>>,
+    /// The connection was closed: no migration starts or keeps a socket.
+    closed: AtomicBool,
+}
+
+/// Moves a dialed QUIC connection to a new local UDP socket (phase 5c,
+/// spec 4.2 roaming); clone it to keep it after the connection went into
+/// a multiplexer.
+#[derive(Clone)]
+pub struct Migrator(Arc<Roaming>);
+
+impl std::fmt::Debug for Migrator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Migrator")
+            .field("local", &self.local_addr())
+            .finish_non_exhaustive()
+    }
+}
+
+/// The unspecified address of `remote`'s family, port 0.
+fn unspecified_for(remote: SocketAddr) -> SocketAddr {
+    if remote.is_ipv4() {
+        ([0, 0, 0, 0], 0).into()
+    } else {
+        ([0u16; 8], 0).into()
+    }
+}
+
+impl Migrator {
+    /// Moves the connection onto a new UDP socket bound to `local` (none
+    /// binds the unspecified address of the peer's family on a fresh
+    /// port), as Go's `Conn.Migrate` does with quic-go's AddPath, Probe
+    /// and Switch. quinn switches the connection to the socket at once
+    /// (with a fresh connection id, and a ping); the server validates the
+    /// new path and the streams carry on. The migration is done when a
+    /// packet arrives on the new socket; if none does within `timeout`,
+    /// the connection goes back to the socket it had. A fresh socket also
+    /// follows the host's current routes, which is how a client that
+    /// changed networks gets onto the new one.
+    ///
+    /// # Errors
+    ///
+    /// The socket's errors, a timeout, or the connection closed.
+    pub fn migrate(&self, local: Option<SocketAddr>, timeout: Duration) -> io::Result<()> {
+        let r = &self.0;
+        let closed = || io::Error::new(io::ErrorKind::NotConnected, "quic: connection closed");
+        let mut current = r.socket.lock().unwrap_or_else(PoisonError::into_inner);
+        if r.closed.load(Ordering::Acquire) {
+            return Err(closed());
+        }
+        let local = local.unwrap_or_else(|| unspecified_for(r.connection.remote_address()));
+        let socket = {
+            let _context = r.rt.enter();
+            Watched::wrap(udp_socket(local)?)?
+        };
+        r.endpoint
+            .rebind_abstract(Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>)?;
+        let connection = r.connection.clone();
+        let probe = Arc::clone(&socket);
+        let waited = block_on(r.rt, Some(timeout), async move {
+            let mut heard = pin!(probe.heard());
+            let mut closed = pin!(connection.closed());
+            std::future::poll_fn(|cx| {
+                if heard.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(true);
+                }
+                if closed.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(false);
+                }
+                Poll::Pending
+            })
+            .await
+        });
+        let back = |current: &Arc<Watched>| {
+            let _ = r
+                .endpoint
+                .rebind_abstract(Arc::clone(current) as Arc<dyn quinn::AsyncUdpSocket>);
+        };
+        match waited {
+            Ok(true) if !r.closed.load(Ordering::Acquire) => {
+                *current = socket;
+                Ok(())
+            }
+            Ok(_) => Err(closed()),
+            Err(e) => {
+                back(&current);
+                Err(e)
+            }
+        }
+    }
+
+    /// The address the connection sends from now.
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.0.endpoint.local_addr().ok()
+    }
 }
 
 #[derive(Default)]
@@ -442,6 +646,7 @@ impl Conn {
             binding,
             control: Mutex::new(Control::default()),
             timeout: Mutex::new(None),
+            roaming: None,
         })
     }
 
@@ -458,6 +663,14 @@ impl Conn {
     #[must_use]
     pub fn binding(&self) -> &[u8] {
         &self.binding
+    }
+
+    /// The handle that moves a dialed connection to a new socket (phase
+    /// 5c); none for an accepted one: only a client migrates (RFC 9000
+    /// section 9).
+    #[must_use]
+    pub fn migrator(&self) -> Option<Migrator> {
+        self.roaming.as_ref().map(|r| Migrator(Arc::clone(r)))
     }
 
     /// The peer's UDP address.
@@ -478,6 +691,9 @@ impl Conn {
     /// Ends the connection and, for a dialed one, its endpoint, after a
     /// short wait for the close to leave.
     pub fn close(&self) {
+        if let Some(r) = &self.roaming {
+            r.closed.store(true, Ordering::Release);
+        }
         self.connection
             .close(VarInt::from_u32(CLOSE_CODE_NORMAL), CLOSE_REASON);
         if let Some(endpoint) = &self.endpoint {
