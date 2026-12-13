@@ -17,6 +17,9 @@ pub const OPT_WITH_ARG: &str = "BDEFIJLOPQRSWbceilmopw";
 /// The hidden noisesh-only option that reads the identity passphrase from
 /// a file descriptor.
 pub const LONG_PASSPHRASE_FD: &str = "--passphrase-fd";
+/// The noisesh-only option that picks predictive local echo, mosh's
+/// `--predict`: adaptive, always, never or experimental.
+pub const LONG_PREDICT: &str = "--predict";
 /// Repeated `-v` beyond this count changes nothing, as in ssh.
 pub const MAX_VERBOSE: u8 = 3;
 /// `-tt` forces a tty even without a local one; more changes nothing.
@@ -95,6 +98,8 @@ pub struct Invocation {
     pub help: bool,
     /// `--passphrase-fd N`.
     pub passphrase_fd: Option<i32>,
+    /// `--predict MODE`; empty when absent.
+    pub predict: String,
     /// Accepted ssh flags noisesh does not act on, with their arguments.
     pub ignored: Vec<String>,
     /// The arguments after the destination joined with single spaces;
@@ -143,6 +148,21 @@ pub fn parse(args: &[String]) -> Result<Invocation, UsageError> {
                 .filter(|fd| *fd >= 0)
                 .ok_or_else(|| usage(format!("bad file descriptor {value:?}")))?;
             inv.passphrase_fd = Some(fd);
+            i += 1;
+            continue;
+        }
+        if let Some(rest) = a.strip_prefix(LONG_PREDICT)
+            && (rest.is_empty() || rest.starts_with('='))
+        {
+            let value = if rest.is_empty() {
+                i += 1;
+                args.get(i)
+                    .ok_or_else(|| usage(format!("{LONG_PREDICT} requires an argument")))?
+                    .as_str()
+            } else {
+                &rest[1..]
+            };
+            inv.predict = value.to_string();
             i += 1;
             continue;
         }
@@ -615,5 +635,24 @@ mod tests {
         ] {
             assert!(parse(&args(bad)).is_err(), "{bad:?}");
         }
+    }
+
+    /// Go's `TestPredict`.
+    #[test]
+    fn predict() {
+        let inv = parse(&args(&["--predict", "always", "-t", "host"])).unwrap();
+        assert_eq!(
+            (inv.predict.as_str(), inv.host.as_str(), inv.force_tty),
+            ("always", "host", 1)
+        );
+        let inv = parse(&args(&["--predict=never", "host", "--predict=x"])).unwrap();
+        assert_eq!(
+            (inv.predict.as_str(), inv.command.as_str()),
+            ("never", "--predict=x")
+        );
+        assert!(
+            parse(&args(&["--predict"])).is_err(),
+            "--predict without a mode accepted"
+        );
     }
 }

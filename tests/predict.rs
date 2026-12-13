@@ -245,3 +245,62 @@ fn predict_never_is_byte_identical() {
     }
     assert_eq!(outputs[0], outputs[1]);
 }
+
+/// A server from before phase 5 refuses a pty request with the unknown
+/// `echo_ack` key (Go's decoder is strict): the client asks again without
+/// it and runs the session, predicting nothing.
+#[test]
+fn pty_without_echo_ack_on_an_old_server() {
+    use noisesh::channel::{self, Body, ExitStatus};
+    let (client, server) = common::inband_pair();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    thread::spawn(move || {
+        let ch = server
+            .accept(Duration::from_secs(30))
+            .unwrap()
+            .accept()
+            .unwrap();
+        while let Some(r) = ch.next_request() {
+            let body = channel::decode_request(r.kind(), r.params()).unwrap();
+            let ok = match &body {
+                Body::Pty(p) => {
+                    log.lock().unwrap().push(p.echo_ack);
+                    !p.echo_ack
+                }
+                _ => true,
+            };
+            let start = matches!(body, Body::Shell(_) | Body::Exec(_));
+            r.reply(ok, Vec::new()).unwrap();
+            if start {
+                ch.send(b"old server\r\n").unwrap();
+                ch.close_write().unwrap();
+                let status = channel::encode_request(&Body::ExitStatus(ExitStatus { status: 5 }));
+                let _ = ch.request(channel::REQUEST_EXIT_STATUS, status, Duration::from_secs(5));
+                let _ = ch.close();
+                return;
+            }
+        }
+    });
+    let screen = ScreenWriter(Arc::new(Mutex::new((Screen::new(40, 10), Vec::new()))));
+    let request = Request {
+        command: "true".into(),
+        pty: Some(Pty {
+            term: "xterm".into(),
+            cols: 40,
+            rows: 10,
+            ..Pty::default()
+        }),
+        predict: Some(Mode::Adaptive),
+        ..Request::default()
+    };
+    let stdio = Stdio {
+        stdin: None,
+        stdout: Box::new(screen.clone()),
+        stderr: Box::new(io::sink()),
+    };
+    let code = session::run(&client, request, stdio, &Cancel::new(), &Logger::discard()).unwrap();
+    assert_eq!(code, 5);
+    assert_eq!(*seen.lock().unwrap(), [true, false]);
+    assert_eq!(screen.bytes(), b"old server\r\n");
+}

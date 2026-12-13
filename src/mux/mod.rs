@@ -10,14 +10,14 @@
 //! request on either.
 
 mod any;
-mod global;
 mod echo;
+mod global;
 pub mod inband;
 pub mod native;
 
 pub use any::{Channel, Incoming, Mux, Pinger, Request, Stderr};
-pub use global::GlobalRequest;
 pub use echo::{EchoMarks, MAX_ECHO_MARKS};
+pub use global::GlobalRequest;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};

@@ -131,19 +131,31 @@ fn run_on(
         stdout,
         mut stderr,
     } = stdio;
-    let (terminal, mut stdout) = match (&mut request.pty, request.predict) {
-        (Some(pty), Some(mode)) => {
-            pty.echo_ack = mode != Mode::Never;
-            let t = Terminal::new(stdout, pty.cols as usize, pty.rows as usize, mode);
+    let mut mode = request.predict.filter(|_| request.pty.is_some());
+    let mut size = None;
+    if let Some(mut pty) = request.pty.take() {
+        pty.echo_ack = mode.is_some_and(|m| m != Mode::Never);
+        size = Some((pty.cols as usize, pty.rows as usize));
+        let mut ok = ask(channel, &Body::Pty(pty.clone()))?;
+        if !ok && pty.echo_ack {
+            // A server from before phase 5 refuses the unknown key: ask
+            // again without it, and predict nothing.
+            log.debug("server refused echo_ack; predicting nothing", &[]);
+            pty.echo_ack = false;
+            mode = Some(Mode::Never);
+            ok = ask(channel, &Body::Pty(pty))?;
+        }
+        if !ok {
+            return Err(Error::Refused(channel::REQUEST_PTY.to_string()));
+        }
+    }
+    let (terminal, mut stdout) = match (size, mode) {
+        (Some((cols, rows)), Some(mode)) => {
+            let t = Terminal::new(stdout, cols, rows, mode);
             (Some(Arc::new(t)), None)
         }
         _ => (None, Some(stdout)),
     };
-    if let Some(pty) = request.pty.take()
-        && !ask(channel, &Body::Pty(pty))?
-    {
-        return Err(Error::Refused(channel::REQUEST_PTY.to_string()));
-    }
     let body = if request.command.is_empty() {
         Body::Shell(Shell)
     } else {
