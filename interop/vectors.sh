@@ -15,6 +15,7 @@ rust_repo=$(cd "$(dirname "$0")/.." && pwd)
 
 cmp "$go_repo/keyfile/testdata/vectors.json" "$rust_repo/testdata/keyfile_vectors.json"
 cmp "$go_repo/noise/testdata/handshake.json" "$rust_repo/testdata/handshake.json"
+cmp "$go_repo/testdata/interop/channel.json" "$rust_repo/testdata/interop/channel.json"
 mkdir -p "$go_repo/cmd/rust-interop-framevectors"
 cp "$rust_repo/interop/go/framevectors/main.go" "$go_repo/cmd/rust-interop-framevectors/"
 (cd "$go_repo" && go run ./cmd/rust-interop-framevectors) | cmp - "$rust_repo/testdata/frames.json"

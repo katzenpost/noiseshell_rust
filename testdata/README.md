@@ -11,6 +11,7 @@ the pty modes body, the hello payload and the channel frame sequences.
 | `keyfile_vectors.json` | `keyfile/testdata/vectors.json`, copied unchanged | `tests/keyfile.rs` |
 | `handshake.json` | `noise/testdata/handshake.json`, copied unchanged | `tests/handshake_vectors.rs` |
 | `frames.json` | printed by `interop/go/framevectors` (Go's `frame.Marshal`, `channel.EncodeRequest` and `noise.HelloPayloads`) run in that checkout | `tests/frame.rs`, `tests/channel.rs` |
+| `interop/channel.json` | `testdata/interop/channel.json`, copied unchanged | `tests/channel_vectors.rs` |
 
 `interop/vectors.sh <noiseshell_go checkout>` regenerates them and
 compares them with these files.

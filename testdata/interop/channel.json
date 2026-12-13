@@ -1,0 +1,234 @@
+{
+  "version": 1,
+  "window": 2097152,
+  "vectors": [
+    {
+      "name": "open, open_ok, close",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "close"},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "open, open_err",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_err", "ch": 1, "code": 2, "msg": "refused"}},
+        {"expect": "open_err", "code": 2}
+      ]
+    },
+    {
+      "name": "refused: the peer's open is rejected",
+      "steps": [
+        {"in": {"kind": "open", "ch": 9, "type": "x11", "window": 2097152}},
+        {"expect": "incoming", "type": "x11"},
+        {"act": "reject", "code": 2, "msg": "not implemented"},
+        {"out": {"kind": "open_err", "ch": 9, "code": 2, "msg": "not implemented"}}
+      ]
+    },
+    {
+      "name": "accept; data then eof each way; close",
+      "steps": [
+        {"in": {"kind": "open", "ch": 9, "type": "session", "window": 2097152}},
+        {"expect": "incoming", "type": "session"},
+        {"act": "accept"},
+        {"out": {"kind": "open_ok", "ch": 9, "peer_ch": 1, "window": 2097152}},
+        {"in": {"kind": "data", "ch": 1, "data": "6869"}},
+        {"expect": "read", "data": "6869"},
+        {"in": {"kind": "eof", "ch": 1}},
+        {"expect": "read_eof"},
+        {"act": "write", "data": "796f"},
+        {"out": {"kind": "data", "ch": 9, "data": "796f"}},
+        {"act": "write_stderr", "data": "6572"},
+        {"out": {"kind": "stderr", "ch": 9, "data": "6572"}},
+        {"act": "close_write"},
+        {"out": {"kind": "eof", "ch": 9}},
+        {"act": "close"},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "half-close: our eof, the peer still sends",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "close_write"},
+        {"out": {"kind": "eof", "ch": 9}},
+        {"act": "write", "data": "6869", "error": "closed"},
+        {"in": {"kind": "data", "ch": 1, "data": "6f7574"}},
+        {"expect": "read", "data": "6f7574"},
+        {"in": {"kind": "eof", "ch": 1}},
+        {"expect": "read_eof"},
+        {"in": {"kind": "close", "ch": 1}},
+        {"out": {"kind": "close", "ch": 9}}
+      ]
+    },
+    {
+      "name": "half-close: our eor, the peer's data is dropped",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "close_read"},
+        {"out": {"kind": "eor", "ch": 9}},
+        {"in": {"kind": "data", "ch": 1, "data": "6869"}},
+        {"expect": "read_eof"},
+        {"act": "write", "data": "796f"},
+        {"out": {"kind": "data", "ch": 9, "data": "796f"}},
+        {"act": "close"},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "half-close: the peer's eor stops our writes",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"in": {"kind": "eor", "ch": 1}},
+        {"expect": "quiet"},
+        {"act": "write", "data": "6869", "error": "peer_stopped_reading"},
+        {"in": {"kind": "data", "ch": 1, "data": "6f7574"}},
+        {"expect": "read", "data": "6f7574"}
+      ]
+    },
+    {
+      "name": "data after the peer's eof is a violation",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"in": {"kind": "eof", "ch": 1}},
+        {"in": {"kind": "data", "ch": 1, "data": "6869"}},
+        {"expect": "violation"}
+      ]
+    },
+    {
+      "name": "the peer closes first; we answer close",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"in": {"kind": "close", "ch": 1}},
+        {"out": {"kind": "close", "ch": 9}},
+        {"expect": "read_eof"},
+        {"act": "write", "data": "6869", "error": "closed"}
+      ]
+    },
+    {
+      "name": "both close at once",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "close"},
+        {"in": {"kind": "close", "ch": 1}},
+        {"out": {"kind": "close", "ch": 9}}
+      ]
+    },
+    {
+      "name": "request and reply each way",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "request", "req": "env", "params": "a200644c414e47016143"},
+        {"out": {"kind": "request", "ch": 9, "id": 1, "req": "env", "params": "a200644c414e47016143"}},
+        {"in": {"kind": "reply", "ch": 1, "id": 1, "ok": true}},
+        {"expect": "reply", "ok": true},
+        {"in": {"kind": "request", "ch": 1, "id": 4, "req": "winch"}},
+        {"expect": "request", "req": "winch"},
+        {"act": "reply", "ok": false},
+        {"out": {"kind": "reply", "ch": 9, "id": 4, "ok": false}}
+      ]
+    },
+    {
+      "name": "late reply after cancel is dropped; an unknown reply is a violation",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "request", "req": "env", "params": "a200644c414e47016143"},
+        {"out": {"kind": "request", "ch": 9, "id": 1, "req": "env", "params": "a200644c414e47016143"}},
+        {"act": "cancel_request"},
+        {"in": {"kind": "reply", "ch": 1, "id": 1, "ok": true}},
+        {"expect": "quiet"},
+        {"in": {"kind": "reply", "ch": 1, "id": 2, "ok": true}},
+        {"expect": "violation"}
+      ]
+    },
+    {
+      "name": "a request after our close dies with the channel",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"expect": "open_ok"},
+        {"act": "close"},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "request", "ch": 1, "id": 1, "req": "signal"}},
+        {"expect": "quiet"},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "abandoned open: open_ok after cancel is met with close",
+      "steps": [
+        {"act": "open", "type": "session"},
+        {"out": {"kind": "open", "ch": 1, "type": "session", "window": 2097152}},
+        {"act": "cancel_open"},
+        {"in": {"kind": "open_ok", "ch": 1, "peer_ch": 9, "window": 2097152}},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "session: data, then eof, then exit_status, then close",
+      "steps": [
+        {"in": {"kind": "open", "ch": 9, "type": "session", "window": 2097152}},
+        {"act": "serve_session"},
+        {"out": {"kind": "open_ok", "ch": 9, "peer_ch": 1, "window": 2097152}},
+        {"in": {"kind": "request", "ch": 1, "id": 1, "req": "exec", "params": "a100727072696e7466206f75743b20657869742033"}},
+        {"out": {"kind": "reply", "ch": 9, "id": 1, "ok": true}},
+        {"out": {"kind": "data", "ch": 9, "data": "6f7574"}},
+        {"out": {"kind": "eof", "ch": 9}},
+        {"out": {"kind": "request", "ch": 9, "id": 1, "req": "exit_status", "params": "a10003"}},
+        {"in": {"kind": "reply", "ch": 1, "id": 1, "ok": true}},
+        {"out": {"kind": "close", "ch": 9}},
+        {"in": {"kind": "close", "ch": 1}}
+      ]
+    },
+    {
+      "name": "session: eof, then exit_signal, then close",
+      "steps": [
+        {"in": {"kind": "open", "ch": 9, "type": "session", "window": 2097152}},
+        {"act": "serve_session"},
+        {"out": {"kind": "open_ok", "ch": 9, "peer_ch": 1, "window": 2097152}},
+        {"in": {"kind": "eof", "ch": 1}},
+        {"in": {"kind": "request", "ch": 1, "id": 1, "req": "exec", "params": "a1006d6b696c6c202d5445524d202424"}},
+        {"out": {"kind": "reply", "ch": 9, "id": 1, "ok": true}},
+        {"out": {"kind": "eof", "ch": 9}},
+        {"out": {"kind": "request", "ch": 9, "id": 1, "req": "exit_signal", "params": "a100645445524d"}},
+        {"in": {"kind": "close", "ch": 1}},
+        {"out": {"kind": "close", "ch": 9}}
+      ]
+    }
+  ]
+}

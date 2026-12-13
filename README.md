@@ -12,35 +12,55 @@ Go reference implementation,
 
 ## Is it for you?
 
-Only for reading and contributing. This is phase 1: protocol instances,
-key files, the XX and pqXX handshakes, per-stream keys, CBOR frames and
-the in-band multiplexer are implemented, `noisesh-keygen` works, and
-`noisesh-agent` (the key agent and its client library) works. There is
-no client, server or transport yet, and no security review. The file
-mode library (server, client and transfers) is implemented and tested,
-but no binary uses it yet. It is not
-SSH and does not read OpenSSH files. If you need a remote shell today, use
+Only for reading, contributing and testing. This is phase 2: `noisesh`
+and a single-process `noiseshd --no-privsep` run exec and shell sessions,
+with or without a pty, over QUIC, TCP and SOCKS5 (Tor), with exit status,
+the ssh flag subset rsync and git use, and connection sharing; they
+interoperate with noiseshell_go's binaries in both directions.
+`noisesh-keygen` and `noisesh-agent` (the key agent and its client
+library) work, and the file mode library is implemented and tested, but
+neither noisesh nor noiseshd uses the agent or file mode yet. There is no
+privilege separation and no port forwarding yet, and no security review. It is not SSH and does not read OpenSSH
+files. If you need a remote shell today, use
 [OpenSSH](https://www.openssh.com/).
 
 ## Fastest path
 
 Requires a stable Rust toolchain (edition 2024) and a C compiler (hpqc's
-CTIDH is C). The first build compiles hpqc and takes a few minutes.
+CTIDH and ring are C). The first build compiles hpqc and takes a few
+minutes.
 
 ```sh
 git clone https://github.com/katzenpost/noiseshell_rust
 cd noiseshell_rust
 cargo build --release
-./target/release/noisesh-keygen key new --kind kem --scheme MLKEM768-X25519 --out /tmp/id --no-passphrase
-./target/release/noisesh-keygen key fingerprint /tmp/id
-./target/release/noisesh-keygen protocol new --kind pqnoise --kem MLKEM768-X25519 --name pq --out /tmp/pq.toml
-./target/release/noisesh-keygen protocol show /tmp/pq.toml   # Noise_pqXX_MLKEM768-X25519_ChaChaPoly_BLAKE2b
-eval "$(./target/release/noisesh-agent)"                       # starts the agent
-./target/release/noisesh-agent add /tmp/id
-./target/release/noisesh-agent list
-eval "$(./target/release/noisesh-agent -k)"                    # stops it
-cargo test
+export PATH=$PWD/target/release:$PATH
+
+# Server side: a host key, a protocol file and a config.
+mkdir -p /tmp/srv/protocols
+noisesh-keygen key new --kind kem --scheme MLKEM768-X25519 --out /tmp/srv/host_key --no-passphrase
+noisesh-keygen protocol new --kind pqnoise --kem MLKEM768-X25519 --name pq --out /tmp/srv/protocols/pq.toml
+cat > /tmp/srv/noiseshd.toml <<'TOML'
+host_key = "/tmp/srv/host_key"
+protocols = "/tmp/srv/protocols"
+[[listener]]
+transport = "quic"
+listen = "127.0.0.1:7447"
+protocol = "pq"
+TOML
+noiseshd --config /tmp/srv/noiseshd.toml --no-privsep   # prints the host line
+
+# Client side (another terminal): an identity, authorized for your user.
+noisesh-keygen key new --kind kem --scheme MLKEM768-X25519 --no-passphrase
+#   add ~/.local/share/noisesh/keys/id_mlkem768-x25519.pub to
+#   ~/.config/noisesh/authorized.toml as a [[key]] (scheme, base64 key)
+noisesh-keygen host add '<host line>' --name pq
+noisesh -o ControlMaster=no 127.0.0.1 -p 7447 -oStrictHostKeyChecking=yes uname -a
 ```
+
+`noisesh` needs a `[defaults] protocol = "pq"` (or a `[[host]]` entry
+naming it) in `~/.config/noisesh/config.toml`; `tests/common/e2e.rs`
+builds the whole setup the same way.
 
 ## Map
 
@@ -55,19 +75,33 @@ cargo test
   (constraints, confirm prompt, lock, lifetime), server and client.
 - `src/unixsock.rs`, `src/sys.rs`: unix sockets owned through a lock file,
   peer credentials, and every libc call behind a safe wrapper.
-- `src/noise/`: Noise `CipherState`, `SymmetricState` and
-  `HandshakeState` for XX and pqXX, sessions, per-stream keys, record
-  framing.
-- `src/cbor.rs`: deterministic CBOR encoding and strict decoding.
-- `src/frame.rs`, `src/channel.rs`: frames, session request bodies, the
-  channel type registry.
-- `src/mux/`: the send clock and the in-band multiplexer (`mux::inband`).
 - `src/filemode/`: file mode (spec section 6): its wire format, the
   server state machine and `serve` loop, the pipelined client and its
   transfers, and the per-OS beneath-constrained opens.
-- `src/config.rs`: XDG paths and the runtime directory.
-- `src/bin/noisesh-keygen/`: the key and protocol file tool.
-- `src/bin/noisesh-agent/`: the key agent.
+- `src/noise/`: Noise `CipherState`, `SymmetricState` and
+  `HandshakeState` for XX and pqXX, sessions, per-stream keys, record
+  framing, the hello payload.
+- `src/cbor.rs`: deterministic CBOR encoding and strict decoding.
+- `src/frame.rs`, `src/channel.rs`: frames, session request bodies, the
+  channel type registry.
+- `src/chanfsm.rs`, `src/sessionfsm.rs`: the channel and session
+  lifecycles as pure state machines (ports of Go's).
+- `src/mux/`: the in-band multiplexer (`inband`, tcp and socks), the
+  native one (`native`, one QUIC stream per channel) and the types that
+  are either.
+- `src/transport/`: `tcp` (and unix sockets), `socks` (SOCKS5 client),
+  `quic` (quinn + rustls; the only async code), the registry.
+- `src/conn.rs`: dial and accept: handshake with the hello, host key
+  policy, authorization.
+- `src/config/`: client and server TOML, known_hosts, authorized keys,
+  XDG paths and the runtime directory.
+- `src/session/`: the session channel: exec, shell, pty, env, signals,
+  exit status; server and client.
+- `src/term.rs`: RFC 4254 terminal modes, raw mode, window sizes.
+- `src/master/`: the connection master (fd passing over a unix socket).
+- `src/sshcompat.rs`: the ssh command line subset.
+- `src/hostline.rs`: `noisesh://host:port/#key=..&proto=..` host lines.
+- `src/bin/`: `noisesh`, `noiseshd`, `noisesh-keygen`, `noisesh-agent`.
 - `testdata/`: test vectors from noiseshell_go, with their provenance.
 - `interop/`: scripts that run this implementation against a
   noiseshell_go checkout.
@@ -76,61 +110,69 @@ cargo test
 ## Specification
 
 The source of truth is noiseshell_go's
-[docs/spec](https://github.com/katzenpost/noiseshell_go/blob/phase1-protocol/docs/spec/README.md)
-and its design, [docs/PLAN.md](https://github.com/katzenpost/noiseshell_go/blob/phase1-protocol/docs/PLAN.md).
-[docs/README.md](docs/README.md) lists where this implementation is
-stricter or looser than Go.
+[docs/spec](https://github.com/katzenpost/noiseshell_go/blob/main/docs/spec/README.md)
+and its design, [docs/PLAN.md](https://github.com/katzenpost/noiseshell_go/blob/main/docs/PLAN.md).
+[docs/README.md](docs/README.md) lists where this implementation differs
+from Go.
 
 ## Status
 
-Pre-alpha, phase 1. Unix only: Linux, FreeBSD and macOS are supported
+Pre-alpha, phase 2. Unix only: Linux, FreeBSD and macOS are supported
 and tested in CI; other BSDs are best effort. Windows is not supported,
 and the crate refuses to compile on non-Unix targets. Depends on hpqc's Rust port (crate `hpqc` 0.0.96, git
 pinned), which lacks some schemes hpqc Go has (HQC, sntrup, FrodoKEM,
 X-Wing, Kyber, hedged ML-KEM, most CTIDH variants; see `src/schemes.rs`);
 protocol validation names them as Go-only.
 
-Interoperates with noiseshell_go (branch `phase1-protocol`; the agent
-with `main`). What proves it:
+Interoperates with noiseshell_go at its phase 2 merge (`1bf206e`; the
+agent and file mode with `main`). What
+proves it:
 
 - the Go key file, XX transcript and stream key vectors reproduce byte for
   byte (`testdata/`, `tests/keyfile.rs`, `tests/handshake_vectors.rs`);
-- every frame kind and request body encodes as Go's encoder does
+- every frame kind, request body and the hello encode as Go's encoder does
   (`testdata/frames.json`, `tests/frame.rs`, `tests/channel.rs`);
+- Go's channel frame-sequence vectors replay against the in-band mux at
+  the wire (`testdata/interop/channel.json`, `tests/channel_vectors.rs`);
 - `interop/keyfile-interop.sh`: each `noisesh-keygen` reads and
   re-encrypts the other's key files and protocol files;
 - `interop/session-interop.sh`: live Go-Rust handshakes (pqXX and XX, both
-  roles) followed by an in-band mux exchange.
+  roles) followed by an in-band mux exchange;
+- `interop/e2e-interop.sh`: Go's end-to-end scenarios (exec, exit status,
+  signals, stdin, env, host key policy, pqXX with a passphrase, rsync,
+  git, a pty session) with a Go noiseshd and the Rust noisesh and the
+  other way round, over quic, tcp and socks, and each noisesh serving
+  the other as connection master (`tests/interop.rs`).
 - `interop/agent-interop.sh`: the agent wire vectors
   (`testdata/agent_vectors.json`), Go and Rust agents with Go and Rust
   clients in all four pairings, each `noisesh-agent` CLI managing the
-  other's agent, and each `-k` stopping the other's daemonised agent.
+  other's agent, and each `-k` stopping the other's daemonised agent
+  (against noiseshell_go `main`);
 - file mode (against noiseshell_go `main`): Go's wire vectors reproduce
   byte for byte (`testdata/filemode_vectors.json`, `tests/filemode_wire.rs`),
   and `interop/filemode-interop.sh` runs a Go server with a Rust client
   and a Rust server with a Go client.
-
-Go cannot yet produce deterministic pqXX transcripts (hpqc Go's
-encapsulation is not seedable), so pqXX is checked by the live sessions.
 
 ## Testing
 
 ```sh
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test                                    # includes tests/e2e.rs (rsync, git when installed)
 NOISESH_ALL_SCHEMES=1 cargo test --test handshake   # every registered scheme, slow
 interop/vectors.sh ../noiseshell_go           # testdata/ against a Go checkout
 interop/keyfile-interop.sh ../noiseshell_go   # needs Go
 interop/session-interop.sh ../noiseshell_go   # needs Go
+interop/e2e-interop.sh ../noiseshell_go       # needs Go, rsync and git
 interop/agent-interop.sh ../noiseshell_go     # needs Go and the agent package
 interop/filemode-interop.sh ../noiseshell_go  # needs Go, a checkout of main
 ```
 
-The interop scripts copy small Go programs into the checkout's `cmd/`
-(and a test into `agent/`), so point them at a scratch checkout. CI runs
-the checks on Ubuntu, macOS and FreeBSD, and the interop scripts against
-pinned noiseshell_go commits (`.github/workflows/ci.yml`).
+`tests/transport.rs` also dials through Tor when one listens on
+127.0.0.1:9050. The vector and session scripts copy small Go programs
+into the checkout's `cmd/` (and a test into `agent/`), so point them at a
+scratch checkout. CI runs the checks on Ubuntu, macOS and FreeBSD, and
+the interop scripts against pinned noiseshell_go commits (`.github/workflows/ci.yml`).
 
 ## Contributing
 

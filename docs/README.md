@@ -1,13 +1,12 @@
 # Implementation notes
 
 The specification is noiseshell_go's
-[docs/spec/README.md](https://github.com/katzenpost/noiseshell_go/blob/phase1-protocol/docs/spec/README.md);
-this crate implements its sections 1 to 4 and 7, and, from the spec on
-noiseshell_go's
-[`main`](https://github.com/katzenpost/noiseshell_go/blob/main/docs/spec/README.md),
-section 12 (the agent), the socket ownership rules of section 10, and the
-file mode library of section 6 (`filemode`; the `noisesh` and `noiseshd`
-binaries that use it are not here yet). Where the two implementations
+[docs/spec/README.md](https://github.com/katzenpost/noiseshell_go/blob/main/docs/spec/README.md);
+this crate implements its sections 1 to 5, 7, 9 and 10 as noiseshell_go
+has them at its phase 2 merge, and, from the spec on noiseshell_go's
+`main`, section 12 (the agent), the socket ownership rules of section 10,
+and the file mode library of section 6 (`filemode`; the `noisesh` and
+`noiseshd` binaries do not use it yet). Where the two implementations
 differ, the differences are below. None changes a byte on the wire for
 inputs Go produces.
 
@@ -133,3 +132,71 @@ also a state machine (`filemode::Server`: a request in, its replies out
 through a sink), and `filemode::serve` is the loop around it. All calls
 into libc are in `src/sys.rs`, each behind a safe wrapper with its
 justification; file mode makes its system calls through `rustix`.
+
+## Phase 2: transports, sessions, client and server
+
+The reference is noiseshell_go at its phase 2 merge (`1bf206e`), which
+`testdata/README.md` and CI pin. `tests/interop.rs` runs Go's end-to-end
+scenarios with a Go noiseshd and the Rust noisesh and the other way
+round, and both noisesh implementations as each other's connection
+master. These differences remain; none is visible on the wire to a Go
+peer.
+
+### QUIC
+
+- quinn with rustls replaces quic-go. The TLS crypto provider is ring
+  (quinn compiles its rustls integration only with ring or aws-lc-rs).
+  The tokio runtime quinn needs is confined to `transport::quic`; every
+  call there blocks on it from the caller's thread.
+- The throwaway server certificate is ed25519, DER built by hand
+  (`transport::cert`); it is valid from a day before start, Go's from an
+  hour before. The client accepts any certificate and checks the TLS 1.3
+  handshake signature against it, which is what Go's
+  `InsecureSkipVerify` does.
+- UDP sockets ask for 7 MiB buffers, as quic-go does; quinn asks for
+  none, and on FreeBSD's 42 KiB default a Classic McEliece handshake
+  message is lost in drops.
+- A dial gives up after 10 s of QUIC handshake (quic-go: 5 s without a
+  packet).
+- On the native mux, a channel record that does not decrypt or decode
+  fails the connection, as the spec says. Go treats any read failure on a
+  channel stream, this one included, as the stream ending.
+
+### Multiplexers
+
+- The in-band mux keeps its own sans-I/O state machine
+  (`mux::inband::state`); Go phase 2 rewrote inbandmux over chanfsm. The
+  frame sequences are checked against Go's `testdata/interop/channel.json`
+  (`tests/channel_vectors.rs`). That replay found data after the peer's
+  `eof` (and a second `eof` or `eor`) accepted here; they are protocol
+  violations now, as in Go.
+- The native mux drives channels through `chanfsm`, a port of Go's.
+- The in-band mux rekeys on its byte budget only. Go phase 2 added the
+  hourly time budget to both muxes; here only the native mux has it so
+  far (the in-band sender is being reworked in the PR 1 review fixes).
+- `open`, `request` and `accept` take timeouts where Go takes contexts;
+  the session client waits up to 120 s for an answer.
+
+### Sessions, client, server, master
+
+- `sessionfsm` is a port of Go's; the session code around it uses
+  threads and one event queue per session instead of goroutines and
+  `select`.
+- The PTY child is started with `setsid` and `TIOCSCTTY` in `pre_exec`
+  (rustix system calls), the only `unsafe` besides `getpeereid` on the
+  BSDs and macOS (rustix has no wrapper) and borrowing the
+  `--passphrase-fd` descriptor. rustix rather than nix: it is already in
+  the dependency graph (tempfile), it wraps `TIOCSCTTY`, the pty calls and
+  `SCM_RIGHTS` safely, and on Linux it needs no libc.
+- The connection master does not set the passed descriptors
+  non-blocking: `O_NONBLOCK` belongs to the open file description, which
+  the thin client and its terminal share. It reads the passed stdin
+  through `poll` instead, so it can stop when the session ends.
+- `--passphrase-fd` duplicates the descriptor and leaves it open; Go's
+  noisesh closes it.
+- Log lines follow slog's text format, with UTC timestamps.
+- The current user is the `/etc/passwd` entry of the uid, else `$USER`,
+  as Go's `os/user` does without cgo.
+- `noisesh --help` prints the long description and the usage line;
+  completions come from clap_complete (bash, zsh, fish, elvish,
+  powershell), Go's from cobra.
