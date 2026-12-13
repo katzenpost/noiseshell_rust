@@ -4,7 +4,9 @@
 
 use std::path::PathBuf;
 
+pub mod e2e;
 pub mod filemode;
+pub mod scenarios;
 pub mod socks5;
 
 /// Reads a file under `testdata/`.

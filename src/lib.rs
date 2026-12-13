@@ -54,6 +54,7 @@ pub mod sys;
 pub mod term;
 pub mod transport;
 pub mod unixsock;
+pub mod user;
 
 /// Compiles only if `T` wipes itself on drop: the tests pass each field
 /// that holds a secret, so a field changed to a plain buffer fails to

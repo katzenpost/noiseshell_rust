@@ -36,6 +36,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{CryptoProvider, WebPkiSupportedAlgorithms};
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use secrecy::ExposeSecret;
 use tokio::runtime::Runtime;
 use tokio::sync::Notify;
 
@@ -70,6 +71,10 @@ const CLOSE_REASON: &[u8] = b"closed";
 const CLOSE_FLUSH: Duration = Duration::from_millis(200);
 /// The runtime's worker threads.
 const RUNTIME_THREADS: usize = 2;
+/// The UDP socket buffer size quic-go asks for.
+const UDP_BUFFER_SIZE: usize = 7 << 20;
+/// The least buffer size worth asking for.
+const UDP_BUFFER_FLOOR: usize = 256 << 10;
 /// Finished handshakes waiting for accept.
 const ACCEPT_QUEUE: usize = 64;
 
@@ -190,7 +195,7 @@ fn client_config() -> Result<quinn::ClientConfig, Error> {
 
 fn server_config() -> Result<quinn::ServerConfig, Error> {
     let minted = cert::generate().map_err(|_| Error::Quic("certificate: no randomness".into()))?;
-    let key = PrivatePkcs8KeyDer::from(minted.key_pkcs8.to_vec());
+    let key = PrivatePkcs8KeyDer::from(minted.key_pkcs8.expose_secret().to_vec());
     let mut tls = rustls::ServerConfig::builder_with_provider(provider())
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(quic_error)?
@@ -202,6 +207,29 @@ fn server_config() -> Result<quinn::ServerConfig, Error> {
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport_config()));
     Ok(config)
+}
+
+/// An endpoint on a UDP socket of its own whose buffers are raised to
+/// [`UDP_BUFFER_SIZE`] (or as close as the kernel allows), as quic-go does:
+/// a 1.3 MiB Classic McEliece handshake message overruns default buffers
+/// (42 KiB on FreeBSD) and stalls in retransmissions.
+fn endpoint(server: Option<quinn::ServerConfig>, local: SocketAddr) -> io::Result<Endpoint> {
+    let socket = std::net::UdpSocket::bind(local)?;
+    for set in [
+        rustix::net::sockopt::set_socket_recv_buffer_size,
+        rustix::net::sockopt::set_socket_send_buffer_size,
+    ] {
+        let mut size = UDP_BUFFER_SIZE;
+        while size >= UDP_BUFFER_FLOOR && set(&socket, size).is_err() {
+            size /= 2;
+        }
+    }
+    Endpoint::new(
+        quinn::EndpointConfig::default(),
+        server,
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
 }
 
 fn resolve(address: &str) -> Result<SocketAddr, Error> {
@@ -240,7 +268,7 @@ impl Transport for Quic {
         let (endpoint, connecting) = {
             // quinn spawns its drivers on the runtime it finds in context.
             let _context = rt.enter();
-            let endpoint = Endpoint::client(local)?;
+            let endpoint = endpoint(None, local)?;
             let connecting = endpoint
                 .connect_with(config, remote, &remote.ip().to_string())
                 .map_err(quic_error)?;
@@ -262,7 +290,7 @@ impl Transport for Quic {
         let config = server_config()?;
         let endpoint = {
             let _context = rt.enter();
-            Endpoint::server(config, local)?
+            endpoint(Some(config), local)?
         };
         // Handshakes complete concurrently, as quic-go's do; accept takes
         // the finished ones in order. A failed QUIC handshake is the peer's

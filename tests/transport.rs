@@ -328,3 +328,29 @@ fn quic_dial_nobody_times_out() {
     let addr = silent.local_addr().unwrap().to_string();
     assert!(tr.dial(&addr, Duration::from_millis(300)).is_err());
 }
+
+/// A Classic McEliece handshake message is about 1.3 MiB; it must cross
+/// the control stream well within the handshake deadline.
+#[test]
+fn quic_large_messages_cross_quickly() {
+    let (mut client, mut server) = quic_pair();
+    let big = vec![7u8; 2 << 20];
+    let start = std::time::Instant::now();
+    thread::scope(|s| {
+        s.spawn(|| client.write_all(&big).unwrap());
+        let mut got = vec![0u8; big.len()];
+        server.read_exact(&mut got).unwrap();
+        assert!(got == big);
+    });
+    thread::scope(|s| {
+        s.spawn(|| server.write_all(&big).unwrap());
+        let mut back = vec![0u8; big.len()];
+        client.read_exact(&mut back).unwrap();
+        assert!(back == big);
+    });
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "4 MiB took {:?}",
+        start.elapsed()
+    );
+}

@@ -9,7 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
-use zeroize::Zeroizing;
+use secrecy::{ExposeSecret, SecretSlice};
 
 use crate::log::civil_from_days;
 
@@ -45,11 +45,14 @@ const OID_SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]
 const SECONDS_PER_DAY: u64 = 24 * 60 * 60;
 
 /// A certificate and its private key (PKCS#8), the key wiped on drop.
+/// rustls takes a copy of the key for the server configuration; the
+/// certificate authenticates nothing (see `quic`), so that copy is not
+/// worth more care.
 pub struct SelfSigned {
     /// The certificate, DER.
     pub cert_der: Vec<u8>,
     /// The private key, PKCS#8 DER.
-    pub key_pkcs8: Zeroizing<Vec<u8>>,
+    pub key_pkcs8: SecretSlice<u8>,
 }
 
 impl std::fmt::Debug for SelfSigned {
@@ -129,8 +132,8 @@ fn extensions() -> Vec<u8> {
 pub fn generate() -> Result<SelfSigned, ring::error::Unspecified> {
     let rng = SystemRandom::new();
     let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)?;
-    let key_pkcs8 = Zeroizing::new(pkcs8.as_ref().to_vec());
-    let pair = Ed25519KeyPair::from_pkcs8(&key_pkcs8)?;
+    let key_pkcs8 = SecretSlice::from(pkcs8.as_ref().to_vec());
+    let pair = Ed25519KeyPair::from_pkcs8(key_pkcs8.expose_secret())?;
 
     let mut serial = [0u8; 8];
     rng.fill(&mut serial)?;
@@ -190,7 +193,7 @@ mod tests {
     #[test]
     fn the_certificate_carries_a_verifiable_signature() {
         let c = generate().unwrap();
-        let pair = Ed25519KeyPair::from_pkcs8(&c.key_pkcs8).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(c.key_pkcs8.expose_secret()).unwrap();
         let public = pair.public_key().as_ref();
         assert!(
             c.cert_der.windows(public.len()).any(|w| w == public),
