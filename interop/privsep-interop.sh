@@ -20,7 +20,10 @@ work=$(mktemp -d)
 trap 'rm -r -- "$work"' EXIT
 
 cp "$rust_repo/interop/go/privsepvectors/rust_vectors_test.go" "$go_repo/privsep/"
-(cd "$go_repo" && RUST_PRIVSEP_VECTORS="$work/privsep_vectors.json" go test ./privsep -run TestRustPrivsepVectors -count=1 >/dev/null)
+if ! (cd "$go_repo" && RUST_PRIVSEP_VECTORS="$work/privsep_vectors.json" go test ./privsep -run TestRustPrivsepVectors -count=1 -v >"$work/go-test.out" 2>&1); then
+	cat "$work/go-test.out" >&2
+	exit 1
+fi
 cmp "$work/privsep_vectors.json" "$rust_repo/testdata/privsep_vectors.json"
 printf 'ok   testdata/privsep_vectors.json matches noiseshell_go at %s\n' "$(git -C "$go_repo" rev-parse HEAD)"
 cd "$rust_repo"
