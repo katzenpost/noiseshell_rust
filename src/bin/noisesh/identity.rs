@@ -146,3 +146,106 @@ fn read_passphrase_fd(fd: i32) -> Result<SecretSlice<u8>, String> {
         .map_or(0, |i| i + 1);
     Ok(SecretSlice::from(exposed[..end].to_vec()))
 }
+
+/// The `-o` key that selects the agent socket: a path, or `none` to use an
+/// on-disk identity file instead.
+pub const OPTION_IDENTITY_AGENT: &str = "IdentityAgent";
+
+/// An identity backed by noisesh-agent, or none when the agent should not
+/// or cannot be used, so that the caller falls back to a key file, as
+/// Go's noisesh chooses. `-o IdentityAgent=none` disables it, `=path`
+/// names a socket, and otherwise the default socket is used when it
+/// exists. The identity is the one whose fingerprint `-i` (a private or
+/// public key file) or the host entry's identity names, else the first
+/// whose scheme is the protocol's. Every operation is bound to `dest`, the
+/// protocol's hash and the known host key, when there is one.
+pub fn from_agent(
+    identity_agent: Option<&str>,
+    wanted: &[String],
+    protocol: &noisesh::protocol::Protocol,
+    dest: &str,
+    known_host_key: Option<Vec<u8>>,
+) -> Result<Option<(StaticKey, String)>, String> {
+    use noisesh::agent::client::{self, Client};
+    use noisesh::agent::wire::Binding;
+    let Some(socket) = agent_socket(identity_agent) else {
+        return Ok(None);
+    };
+    let agent = match Client::dial(&socket) {
+        Ok(c) => c,
+        Err(client::Error::NoAgent) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let ids = agent.list().map_err(|e| e.to_string())?;
+    let want: Vec<String> = wanted
+        .iter()
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| fingerprint_of(std::path::Path::new(p)))
+        .collect();
+    let Some(info) = pick_identity(&ids, protocol.scheme_name(), &want) else {
+        return Ok(None);
+    };
+    let binding = Binding {
+        protocol_hash: noisesh::noise::prologue(protocol, &[]),
+        peer_static: known_host_key.unwrap_or_default(),
+        handshake_hash: Vec::new(),
+    };
+    let fingerprint = info.fingerprint.clone();
+    let key = client::static_key(std::sync::Arc::new(agent), info, dest, binding);
+    Ok(Some((key, fingerprint)))
+}
+
+/// The agent socket from `-o IdentityAgent`, else the default when it
+/// exists, else none.
+fn agent_socket(identity_agent: Option<&str>) -> Option<PathBuf> {
+    if let Some(value) = identity_agent {
+        if value.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(expand_tilde(value));
+    }
+    let path = noisesh::agent::client::socket_path().ok()?;
+    path.exists().then_some(path)
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return PathBuf::from(home).join(rest);
+    }
+    PathBuf::from(path)
+}
+
+/// The fingerprint of a private or public key file.
+fn fingerprint_of(path: &std::path::Path) -> Option<String> {
+    if let Ok(file) = keyfile::load(path) {
+        return Some(file.header.fingerprint());
+    }
+    let bytes = std::fs::read(path).ok()?;
+    // Only the fingerprint is needed, the same for either reading of an
+    // ambiguous scheme name.
+    let first = keyfile::parse_public_pem_any_kind(&bytes)
+        .ok()?
+        .into_iter()
+        .next()?;
+    Some(keyfile::fingerprint(&first.scheme, &first.public))
+}
+
+/// An identity whose fingerprint is wanted (when `-i` named resolvable
+/// keys) and whose scheme matches, else the first of the matching scheme.
+fn pick_identity<'a>(
+    ids: &'a [noisesh::agent::wire::IdentityInfo],
+    scheme: &str,
+    want: &[String],
+) -> Option<&'a noisesh::agent::wire::IdentityInfo> {
+    let matching =
+        |id: &&noisesh::agent::wire::IdentityInfo| id.scheme.eq_ignore_ascii_case(scheme);
+    if !want.is_empty() {
+        // -i named a key the agent does not hold: fall back to the file.
+        return want
+            .iter()
+            .find_map(|fp| ids.iter().filter(matching).find(|id| id.fingerprint == *fp));
+    }
+    ids.iter().find(matching)
+}
