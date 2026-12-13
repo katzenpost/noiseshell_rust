@@ -11,6 +11,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::{Ed25519KeyPair, KeyPair};
 use zeroize::Zeroizing;
 
+use crate::log::civil_from_days;
+
 /// The certificate's common name; it carries no meaning.
 pub const CERT_SUBJECT: &str = "noisesh";
 /// The certificate's lifetime; it only has to outlive the process.
@@ -87,20 +89,6 @@ fn name() -> Vec<u8> {
         tlv(TAG_UTF8_STRING, CERT_SUBJECT.as_bytes()),
     ]);
     seq(&[tlv(TAG_SET, &attribute)])
-}
-
-/// Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-fn civil_from_days(days: u64) -> (u64, u64, u64) {
-    let z = days + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + u64::from(month <= 2);
-    (year, month, day)
 }
 
 /// UTCTime before 2050 and GeneralizedTime from then on, as RFC 5280
@@ -183,9 +171,6 @@ mod tests {
 
     #[test]
     fn civil_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(11_016), (2000, 2, 29));
-        assert_eq!(civil_from_days(20_819), (2027, 1, 1));
         assert_eq!(time(0), tlv(TAG_UTC_TIME, b"700101000000Z"));
         assert_eq!(
             time(2_524_608_000),

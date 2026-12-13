@@ -50,6 +50,10 @@ pub const EXPORTER_LABEL: &[u8] = b"EXPORTER-noisesh-binding";
 pub const EXPORTER_LENGTH: usize = 32;
 /// The RTT hint of a direct QUIC path.
 pub const RTT_HINT: Duration = Duration::from_millis(1);
+/// The longest a QUIC handshake may take, as quic-go bounds its
+/// handshake (HandshakeIdleTimeout, 5 s idle) before the Noise handshake
+/// gets its own deadline.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Keeps NAT bindings alive on idle shells.
 pub const KEEP_ALIVE_PERIOD: Duration = Duration::from_secs(15);
 /// How long without any packet before the connection is dead.
@@ -242,10 +246,11 @@ impl Transport for Quic {
                 .map_err(quic_error)?;
             (endpoint, connecting)
         };
-        let connection = block_on(rt, Some(timeout), connecting)?.map_err(|e| {
-            endpoint.close(VarInt::from_u32(CLOSE_CODE_NORMAL), CLOSE_REASON);
-            quic_error(e)
-        })?;
+        let connection =
+            block_on(rt, Some(timeout.min(HANDSHAKE_TIMEOUT)), connecting)?.map_err(|e| {
+                endpoint.close(VarInt::from_u32(CLOSE_CODE_NORMAL), CLOSE_REASON);
+                quic_error(e)
+            })?;
         let conn = Conn::new(rt, connection, Some(endpoint), true)?;
         Ok(TransportConn::Quic(Box::new(conn)))
     }
