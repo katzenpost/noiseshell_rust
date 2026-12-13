@@ -11,7 +11,8 @@ use std::thread;
 use rustix::net::{SendAncillaryBuffer, SendAncillaryMessage, SendFlags, sendmsg};
 
 use super::{
-    Error, Exit, KIND_EXIT, PASSED_FDS, Request, decode_record, encode_winch, protocol, read_record,
+    Error, Exit, KIND_EXIT, PASSED_FDS, Request, decode_record, encode_file_request, encode_winch,
+    protocol, read_record,
 };
 use crate::cancel::Cancel;
 use crate::channel::Winch;
@@ -122,5 +123,38 @@ impl MasterClient {
             });
         }
         Ok(exit.code)
+    }
+}
+
+impl MasterClient {
+    /// Asks the master for a file channel on its connection: the master
+    /// answers with one exit record, an error or code 0, after which the
+    /// returned socket carries the file protocol.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Remote`] for the master's error, [`Error::Protocol`]
+    /// and the socket's errors.
+    pub fn file(self) -> Result<UnixStream, Error> {
+        let mut socket = self.socket;
+        socket.write_all(&encode_file_request()?)?;
+        let record = read_record(&mut socket).map_err(|e| {
+            Error::Io(io::Error::new(
+                e.kind(),
+                format!("master: connection lost: {e}"),
+            ))
+        })?;
+        let (kind, body) = decode_record(&record)?;
+        if kind != KIND_EXIT {
+            return Err(protocol(format!("expected exit, got kind {kind}")));
+        }
+        let exit = Exit::decode(body)?;
+        if !exit.error.is_empty() {
+            return Err(Error::Remote {
+                code: exit.code,
+                message: exit.error,
+            });
+        }
+        Ok(socket)
     }
 }

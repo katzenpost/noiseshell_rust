@@ -38,6 +38,7 @@
 
 mod attrs;
 mod cancel;
+mod channel;
 mod client;
 mod error;
 mod local;
@@ -50,6 +51,7 @@ pub mod wire;
 use std::time::Duration;
 
 pub use cancel::Cancel;
+pub use channel::{Policy, REJECT_NO_ROOT, accept_channel};
 pub use client::{Client, Pending, split_path};
 pub use error::{Error, code_name};
 pub use server::{Options, Server, serve};
