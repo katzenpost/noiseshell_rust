@@ -14,10 +14,11 @@ Go reference implementation,
 
 Only for reading and contributing. This is phase 1: protocol instances,
 key files, the XX and pqXX handshakes, per-stream keys, CBOR frames and
-the in-band multiplexer are implemented, and `noisesh-keygen` works.
-The file mode library (server, client and transfers) is implemented
-and tested, but no binary uses it yet: there is no `noisesh` client,
-`noiseshd` server or transport yet, and no security review. It is not
+the in-band multiplexer are implemented, `noisesh-keygen` works, and
+`noisesh-agent` (the key agent and its client library) works. There is
+no client, server or transport yet, and no security review. The file
+mode library (server, client and transfers) is implemented and tested,
+but no binary uses it yet. It is not
 SSH and does not read OpenSSH files. If you need a remote shell today, use
 [OpenSSH](https://www.openssh.com/).
 
@@ -34,6 +35,10 @@ cargo build --release
 ./target/release/noisesh-keygen key fingerprint /tmp/id
 ./target/release/noisesh-keygen protocol new --kind pqnoise --kem MLKEM768-X25519 --name pq --out /tmp/pq.toml
 ./target/release/noisesh-keygen protocol show /tmp/pq.toml   # Noise_pqXX_MLKEM768-X25519_ChaChaPoly_BLAKE2b
+eval "$(./target/release/noisesh-agent)"                       # starts the agent
+./target/release/noisesh-agent add /tmp/id
+./target/release/noisesh-agent list
+eval "$(./target/release/noisesh-agent -k)"                    # stops it
 cargo test
 ```
 
@@ -46,6 +51,10 @@ cargo test
   PEM, fingerprints.
 - `src/agent.rs`: the static key behind `NikeBackend` / `KemBackend`, and
   the in-process soft key.
+- `src/agent/`: noisesh-agent's wire protocol, identity store
+  (constraints, confirm prompt, lock, lifetime), server and client.
+- `src/unixsock.rs`, `src/sys.rs`: unix sockets owned through a lock file,
+  peer credentials, and every libc call behind a safe wrapper.
 - `src/noise/`: Noise `CipherState`, `SymmetricState` and
   `HandshakeState` for XX and pqXX, sessions, per-stream keys, record
   framing.
@@ -56,8 +65,9 @@ cargo test
 - `src/filemode/`: file mode (spec section 6): its wire format, the
   server state machine and `serve` loop, the pipelined client and its
   transfers, and the per-OS beneath-constrained opens.
-- `src/config.rs`: XDG paths.
+- `src/config.rs`: XDG paths and the runtime directory.
 - `src/bin/noisesh-keygen/`: the key and protocol file tool.
+- `src/bin/noisesh-agent/`: the key agent.
 - `testdata/`: test vectors from noiseshell_go, with their provenance.
 - `interop/`: scripts that run this implementation against a
   noiseshell_go checkout.
@@ -80,8 +90,8 @@ pinned), which lacks some schemes hpqc Go has (HQC, sntrup, FrodoKEM,
 X-Wing, Kyber, hedged ML-KEM, most CTIDH variants; see `src/schemes.rs`);
 protocol validation names them as Go-only.
 
-Interoperates with noiseshell_go (branch `phase1-protocol`). What proves
-it:
+Interoperates with noiseshell_go (branch `phase1-protocol`; the agent
+with `main`). What proves it:
 
 - the Go key file, XX transcript and stream key vectors reproduce byte for
   byte (`testdata/`, `tests/keyfile.rs`, `tests/handshake_vectors.rs`);
@@ -91,6 +101,10 @@ it:
   re-encrypts the other's key files and protocol files;
 - `interop/session-interop.sh`: live Go-Rust handshakes (pqXX and XX, both
   roles) followed by an in-band mux exchange.
+- `interop/agent-interop.sh`: the agent wire vectors
+  (`testdata/agent_vectors.json`), Go and Rust agents with Go and Rust
+  clients in all four pairings, each `noisesh-agent` CLI managing the
+  other's agent, and each `-k` stopping the other's daemonised agent.
 - file mode (against noiseshell_go `main`): Go's wire vectors reproduce
   byte for byte (`testdata/filemode_vectors.json`, `tests/filemode_wire.rs`),
   and `interop/filemode-interop.sh` runs a Go server with a Rust client
@@ -109,13 +123,14 @@ NOISESH_ALL_SCHEMES=1 cargo test --test handshake   # every registered scheme, s
 interop/vectors.sh ../noiseshell_go           # testdata/ against a Go checkout
 interop/keyfile-interop.sh ../noiseshell_go   # needs Go
 interop/session-interop.sh ../noiseshell_go   # needs Go
+interop/agent-interop.sh ../noiseshell_go     # needs Go and the agent package
 interop/filemode-interop.sh ../noiseshell_go  # needs Go, a checkout of main
 ```
 
-The interop scripts copy small Go programs into the checkout's `cmd/`, so
-point them at a scratch checkout. CI runs the checks on Ubuntu, macOS and
-FreeBSD, and the interop scripts against a pinned noiseshell_go commit
-(`.github/workflows/ci.yml`).
+The interop scripts copy small Go programs into the checkout's `cmd/`
+(and a test into `agent/`), so point them at a scratch checkout. CI runs
+the checks on Ubuntu, macOS and FreeBSD, and the interop scripts against
+pinned noiseshell_go commits (`.github/workflows/ci.yml`).
 
 ## Contributing
 

@@ -834,6 +834,7 @@ dependencies = [
  "getrandom",
  "hex",
  "hpqc",
+ "libc",
  "minicbor",
  "pem",
  "rpassword",
