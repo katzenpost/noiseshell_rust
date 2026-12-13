@@ -3,7 +3,8 @@
 
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::mem::ManuallyDrop;
+use std::os::fd::FromRawFd;
 use std::path::{Path, PathBuf};
 
 use zeroize::Zeroizing;
@@ -87,10 +88,12 @@ fn read_descriptor(fd: i32, flag: &'static str) -> Result<Zeroizing<Vec<u8>>, Er
         return Err(Error::BadDescriptor { flag, fd });
     }
     // SAFETY: the user hands this descriptor to the process for reading the
-    // passphrase, as with OpenSSH's and gpg's --passphrase-fd; nothing else
-    // in the process uses it, so taking ownership (and closing it) is sound.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    read_stream(File::from(owned))
+    // passphrase, as with OpenSSH's and gpg's --passphrase-fd. It is only
+    // borrowed: ManuallyDrop never closes it, so it may be 0, 1 or 2 while
+    // std's Stdin, Stdout and Stderr keep using it. A descriptor that is
+    // not open makes the read fail with EBADF.
+    let file = ManuallyDrop::new(unsafe { File::from_raw_fd(fd) });
+    read_stream(&*file)
 }
 
 /// Reads the whole stream and strips one trailing newline (and a carriage

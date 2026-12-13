@@ -2,7 +2,7 @@
 //! and checks the output formats of the Go binary.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
@@ -228,6 +228,48 @@ fn passphrase_from_a_file_descriptor() {
         .unwrap();
     child.stdin.take().unwrap().write_all(b"fdpass\n").unwrap();
     assert!(child.wait().unwrap().success());
+    keyfile::load(&out).unwrap().decrypt(b"fdpass").unwrap();
+}
+
+/// `--passphrase-fd` borrows the descriptor: given stdout, a read-write
+/// file holding the passphrase, it reads it and still prints there after.
+#[test]
+fn passphrase_fd_leaves_the_descriptor_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("k");
+    let stdout_path = dir.path().join("stdout");
+    let mut stdout = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&stdout_path)
+        .unwrap();
+    stdout.write_all(b"fdpass\n").unwrap();
+    stdout.seek(SeekFrom::Start(0)).unwrap();
+    let output = keygen()
+        .args(with_fast_kdf(&[
+            "key",
+            "new",
+            "--kind",
+            "nike",
+            "--scheme",
+            "x25519",
+            "--out",
+            path(&out),
+            "--passphrase-fd",
+            "1",
+        ]))
+        .stdin(Stdio::null())
+        .stdout(stdout)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = fs::read_to_string(&stdout_path).unwrap();
+    assert!(printed.starts_with("fdpass\nprivate key: "), "{printed:?}");
     keyfile::load(&out).unwrap().decrypt(b"fdpass").unwrap();
 }
 
