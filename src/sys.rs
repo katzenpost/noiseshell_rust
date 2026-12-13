@@ -1,6 +1,6 @@
 //! Safe wrappers over the few Unix calls noisesh needs that the standard
 //! library does not offer: peer credentials of a unix socket, `mlock`,
-//! `flock`, `poll`, terminal input flushing, sessions, signals.
+//! `flock`, `poll`, terminal input flushing, sessions, signals, local time.
 //!
 //! This is the only module that calls into `libc`; every `unsafe` block is
 //! here, with its justification. The wrappers are for this crate's own
@@ -20,6 +20,54 @@ pub struct Cred {
     pub uid: u32,
     /// The peer's pid, where the system reports it.
     pub pid: Option<i32>,
+}
+
+/// A broken-down local time, as `localtime_r` gives it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalTime {
+    /// The year, such as 2026.
+    pub year: i32,
+    /// 1 to 12.
+    pub month: i32,
+    /// 1 to 31.
+    pub day: i32,
+    /// 0 to 23.
+    pub hour: i32,
+    /// 0 to 59.
+    pub minute: i32,
+    /// 0 to 60 (a leap second).
+    pub second: i32,
+    /// Seconds east of UTC.
+    pub utc_offset: i64,
+}
+
+/// `sec` (since the Unix epoch) in the local time zone (`TZ`, else
+/// `/etc/localtime`), as Go's `time.Local` shows it; `None` for a time
+/// the C library cannot represent.
+#[must_use]
+pub fn local_time(sec: i64) -> Option<LocalTime> {
+    let t = libc::time_t::try_from(sec).ok()?;
+    let mut tm = std::mem::MaybeUninit::<libc::tm>::zeroed();
+    // SAFETY: t is a valid time_t to read and tm points to a writable
+    // struct tm; localtime_r is the reentrant form and writes only *tm.
+    let r = unsafe { libc::localtime_r(&raw const t, tm.as_mut_ptr()) };
+    if r.is_null() {
+        return None;
+    }
+    // SAFETY: zeroed is a valid struct tm and localtime_r filled it in.
+    let tm = unsafe { tm.assume_init() };
+    // c_long is 32 bits on 32-bit targets.
+    #[allow(clippy::useless_conversion)]
+    let utc_offset = i64::from(tm.tm_gmtoff);
+    Some(LocalTime {
+        year: tm.tm_year.checked_add(1900)?,
+        month: tm.tm_mon + 1,
+        day: tm.tm_mday,
+        hour: tm.tm_hour,
+        minute: tm.tm_min,
+        second: tm.tm_sec,
+        utc_offset,
+    })
 }
 
 /// This process's real uid.

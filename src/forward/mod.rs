@@ -29,7 +29,7 @@ use std::time::Duration;
 
 pub use bridge::bridge;
 pub use client::{Forwards, cancel_remote, dynamic, listen_local, local, remote, serve_forwarded};
-pub use listener::Listener;
+pub use listener::{Closer, Listener};
 pub use server::{Policy, Server};
 pub use wire::{
     DirectTcp, ForwardedTcp, Spec, TcpipForward, TcpipForwardReply, dial_addr, is_wildcard,

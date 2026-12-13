@@ -12,8 +12,8 @@ use std::io::{self, Write};
 pub const EXIT_CONNECTION_ERROR: i32 = 255;
 /// OpenSSH's option letters that take no argument ...
 const OPT_NO_ARG: &str = "1246ACGKMNTVXYZafgknqstvxy";
-/// ... and those that take one.
-const OPT_WITH_ARG: &str = "BDEFIJLOPQRSWbceilmopw";
+/// ... and those that take one (a detached value is the next argument).
+pub const OPT_WITH_ARG: &str = "BDEFIJLOPQRSWbceilmopw";
 /// The hidden noisesh-only option that reads the identity passphrase from
 /// a file descriptor.
 pub const LONG_PASSPHRASE_FD: &str = "--passphrase-fd";
