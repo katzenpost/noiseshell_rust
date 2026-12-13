@@ -5,10 +5,10 @@ The specification is noiseshell_go's
 this crate implements its sections 1 to 5, 7, 9 and 10 as noiseshell_go
 has them at its phase 2 merge, and, from the spec on noiseshell_go's
 `main`, section 12 (the agent), the socket ownership rules of section 10,
-and the file mode library of section 6 (`filemode`; the `noisesh` and
-`noiseshd` binaries do not use it yet). Where the two implementations
-differ, the differences are below. None changes a byte on the wire for
-inputs Go produces.
+file mode (section 6, in the library and in `noisesh file` and
+`noiseshd`), port forwarding (section 5.2) and the fingerprint words and
+identicon. Where the two implementations differ, the differences are
+below. None changes a byte on the wire for inputs Go produces.
 
 ## Handshake
 
@@ -202,3 +202,72 @@ peer.
 - `noisesh --help` prints the long description and the usage line;
   completions come from clap_complete (bash, zsh, fish, elvish,
   powershell), Go's from cobra.
+
+## Phase 4: forwarding and file mode
+
+The forwarding and file mode CLI interop runs against noiseshell_go's
+phase 4b merge (`b2a50cf`, `testdata/README.md`); the library's file mode
+and the fingerprint rendering are checked against `main`. These
+differences remain; none is visible on the wire to a Go peer.
+
+### Global requests
+
+- `Mux::global` takes a timeout where Go's `Global` takes a context; a
+  `tcpip_forward` waits up to 120 s for the server's answer.
+- A `GlobalRequest` dropped unanswered answers `false`; Go leaves an
+  unread request to the peer's context. Before this phase the Rust
+  muxes answered every global request `false` and ignored replies; now a
+  reply to a request never sent is a protocol violation, as in Go.
+
+### Forwarding
+
+- Every accepted connection, connect and bridge runs on threads of its
+  own (Go: goroutines). `listen_local` returns when cancelled without
+  waiting for the connections it already bridged; Go's waits for them.
+- Listeners accept in `poll` on the socket and a wake pipe, so a cancel
+  ends them on the BSDs, where closing a listening socket does not wake
+  `accept`. A cancelled remote forward's socket is closed before the
+  cancel is answered. Binding follows Go's `net.Listen`: `localhost` is
+  its first IPv4 address, and `*`, `0.0.0.0` and `::` are one dual-stack
+  socket (`IPV6_V6ONLY` off).
+- The text after `connect failed: ` in a refusal is the operating
+  system's error text (such as `Connection refused (os error 111)`), not Go's
+  `net` error text; a SOCKS client only sees the reply code, which is
+  the same. The connect timeout applies per resolved address; Go's
+  covers the whole dial.
+- A SOCKS5 domain name that is not UTF-8 is converted lossily; Go passes
+  the bytes on. Neither resolves such a name.
+- `transport::tcp::connect_tcp` (forwards and the tcp transport) now
+  checks that a connect std reports done has a peer: under load FreeBSD
+  can wake std's `poll` for a refused connect with no error pending, and
+  `connect_timeout` returned a socket that never connected.
+
+### File mode in the binaries
+
+- `noiseshd` opens the `[file]` root per file channel with the server's
+  authority, as Go's `--no-privsep` session role does, and refuses the
+  channel with Go's message when it cannot.
+- The connection master relays file channels (`KIND_FILE`) as Go's does
+  at the pinned commit: one exit record, code 0 or the error, then the
+  file protocol bytes; either side's end closes both.
+- `ls` and `stat` show times in the local time zone through
+  `localtime_r` (`sys::local_time`), so `TZ` and `/etc/localtime` as the
+  C library reads them; Go's `time.Local` reads the same sources itself.
+- Names, owners and link targets with control characters are quoted
+  with Go's `strconv.Quote` escapes; other non-printable characters
+  (format characters, unassigned code points) inside such a quoted name
+  are kept, where Go escapes them too.
+- `noisesh file --help` prints the long description and the usage line;
+  Go's comes from cobra, with flags and subcommands.
+- noisesh reads its identity from a key file only: Go's noisesh can ask
+  noisesh-agent, for exec and file mode alike; that is not ported yet.
+
+### Fingerprints
+
+- `fingerprint` renders Go's words and identicon byte for byte
+  (`testdata/fingerprint_vectors.json`), and noisesh's host key prompt,
+  `noisesh-keygen key fingerprint --visual` and `noiseshd fingerprint`
+  show them as Go's do. Colour needs a terminal, `NO_COLOR` unset or
+  empty and `TERM` other than `dumb`, as in Go.
+- `noiseshd --config` is accepted before or after `fingerprint`; Go's
+  `fingerprint` takes its own `--config`.

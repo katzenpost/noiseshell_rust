@@ -18,9 +18,10 @@ with or without a pty, over QUIC, TCP and SOCKS5 (Tor), with exit status,
 the ssh flag subset rsync and git use, and connection sharing; they
 interoperate with noiseshell_go's binaries in both directions.
 `noisesh-keygen` and `noisesh-agent` (the key agent and its client
-library) work, and the file mode library is implemented and tested, but
-neither noisesh nor noiseshd uses the agent or file mode yet. There is no
-privilege separation and no port forwarding yet, and no security review. It is not SSH and does not read OpenSSH
+library) work. Port forwarding (`-L`, `-R`, `-D`) and file mode
+(`noisesh file`) work between noisesh and noiseshd, also across the two
+implementations; noisesh does not use the agent yet. There is no
+privilege separation yet, and no security review. It is not SSH and does not read OpenSSH
 files. If you need a remote shell today, use
 [OpenSSH](https://www.openssh.com/).
 
@@ -78,6 +79,11 @@ builds the whole setup the same way.
 - `src/filemode/`: file mode (spec section 6): its wire format, the
   server state machine and `serve` loop, the pipelined client and its
   transfers, and the per-OS beneath-constrained opens.
+- `src/forward/`: TCP port forwarding (spec section 5.2): `direct_tcp`
+  and `forwarded_tcp` channels, `tcpip_forward`, the SOCKS5 listener of
+  `-D`, and the server's `[forwarding]` policy.
+- `src/fingerprint/`: a key fingerprint as words and an identicon, as the
+  host key prompt and `noiseshd fingerprint` show it.
 - `src/noise/`: Noise `CipherState`, `SymmetricState` and
   `HandshakeState` for XX and pqXX, sessions, per-stream keys, record
   framing, the hello payload.
@@ -151,7 +157,16 @@ proves it:
 - file mode (against noiseshell_go `main`): Go's wire vectors reproduce
   byte for byte (`testdata/filemode_vectors.json`, `tests/filemode_wire.rs`),
   and `interop/filemode-interop.sh` runs a Go server with a Rust client
-  and a Rust server with a Go client.
+  and a Rust server with a Go client;
+- `interop/forward-interop.sh` (against noiseshell_go's phase 4b merge,
+  `b2a50cf`): `-L`, `-R` and `-D` through a Go noiseshd from the Rust
+  noisesh and the other way round, the `[forwarding]` refusals, `noisesh
+  file` transfers and the `[file]` policy, and each noisesh's master
+  lending its connection to the other's file commands
+  (`tests/forward_interop.rs`);
+- `interop/fingerprint-vectors.sh`: the host key words and identicons,
+  plain and in colour, as Go's `fingerprint` renders them
+  (`testdata/fingerprint_vectors.json`).
 
 ## Testing
 
@@ -166,6 +181,8 @@ interop/session-interop.sh ../noiseshell_go   # needs Go
 interop/e2e-interop.sh ../noiseshell_go       # needs Go, rsync and git
 interop/agent-interop.sh ../noiseshell_go     # needs Go and the agent package
 interop/filemode-interop.sh ../noiseshell_go  # needs Go, a checkout of main
+interop/fingerprint-vectors.sh ../noiseshell_go  # needs Go, a checkout of main
+interop/forward-interop.sh ../noiseshell_go   # needs Go, a checkout of b2a50cf
 ```
 
 `tests/transport.rs` also dials through Tor when one listens on
