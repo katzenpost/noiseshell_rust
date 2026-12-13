@@ -50,6 +50,7 @@ pub mod netaddr;
 pub mod noise;
 pub mod osc7577;
 pub mod predict;
+pub mod privsep;
 pub mod protocol;
 mod random;
 pub mod sandbox;

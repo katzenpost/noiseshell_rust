@@ -16,12 +16,15 @@ const MAJOR_TEXT: u8 = 3;
 const MAJOR_MAP: u8 = 5;
 const TRUE: u8 = 0xf5;
 const FALSE: u8 = 0xf4;
+const NULL: u8 = 0xf6;
 
 /// One map value already encoded, or secret bytes to be written as a byte
 /// string straight into the output.
 enum Part<'a> {
     Plain(Vec<u8>),
     Secret(&'a [u8]),
+    /// An item already encoded that holds secrets, copied as is.
+    EncodedSecret(&'a [u8]),
 }
 
 /// Builds a map with small integer keys, written in ascending key order,
@@ -84,6 +87,10 @@ impl<'a> MapWriter<'a> {
         self.plain(key, super::encode(&Value::Integer(i128::from(value))));
     }
 
+    pub(crate) fn put_int(&mut self, key: u64, value: i64) {
+        self.plain(key, super::encode(&Value::Integer(i128::from(value))));
+    }
+
     pub(crate) fn put_text(&mut self, key: u64, value: &str) {
         self.plain(key, encode_text(value));
     }
@@ -92,9 +99,23 @@ impl<'a> MapWriter<'a> {
         self.plain(key, encode_bytes(value));
     }
 
+    /// A byte string, or null for none: how Go writes a nil `[]byte`
+    /// field without `omitempty`.
+    pub(crate) fn put_nullable_bytes(&mut self, key: u64, value: Option<&[u8]>) {
+        match value {
+            Some(b) => self.put_bytes(key, b),
+            None => self.plain(key, vec![NULL]),
+        }
+    }
 
     pub(crate) fn put_secret(&mut self, key: u64, value: &'a [u8]) {
         self.parts.push((key, Part::Secret(value)));
+    }
+
+    /// A value given as its encoding, which holds secrets: it is copied
+    /// straight into the output, never into a buffer of its own.
+    pub(crate) fn put_encoded_secret(&mut self, key: u64, encoded: &'a [u8]) {
+        self.parts.push((key, Part::EncodedSecret(encoded)));
     }
 
     pub(crate) fn put_bool(&mut self, key: u64, value: bool) {
@@ -114,6 +135,7 @@ impl<'a> MapWriter<'a> {
                     key_len(*key)
                         + match part {
                             Part::Plain(b) => b.len(),
+                            Part::EncodedSecret(b) => b.len(),
                             Part::Secret(s) => head_len(s.len()) + s.len(),
                         }
                 })
@@ -124,6 +146,7 @@ impl<'a> MapWriter<'a> {
             write_head(&mut out, 0, *key);
             match part {
                 Part::Plain(b) => out.extend_from_slice(b),
+                Part::EncodedSecret(b) => out.extend_from_slice(b),
                 Part::Secret(s) => {
                     write_head(&mut out, MAJOR_BYTES, s.len() as u64);
                     out.extend_from_slice(s);
@@ -281,6 +304,19 @@ impl Fields {
         }
     }
 
+    /// A signed integer field, as a Go `int` or `int64` reads it.
+    pub(crate) fn int(&mut self, key: u64) -> Result<i64, Error> {
+        match self.take(key) {
+            None => Ok(0),
+            Some(Value::Integer(n)) => {
+                i64::try_from(n).map_err(|_| Error::OutOfRange(self.field(key)))
+            }
+            Some(mut other) => {
+                wipe(&mut other);
+                Err(wrong(&self.field(key), "integer"))
+            }
+        }
+    }
 
     pub(crate) fn u8(&mut self, key: u64) -> Result<u8, Error> {
         let n = self.uint(key, u64::from(u8::MAX))?;
