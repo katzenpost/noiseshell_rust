@@ -6,13 +6,16 @@
 //! transports with their own streams (QUIC): one transport stream per
 //! channel, each with its own cipher states. [`Mux`], [`Channel`],
 //! [`Incoming`] and [`Request`] are either, so the channel layer does not
-//! know which it is on.
+//! know which it is on. [`GlobalRequest`] is a peer's connection-wide
+//! request on either.
 
 mod any;
+mod global;
 pub mod inband;
 pub mod native;
 
 pub use any::{Channel, Incoming, Mux, Request, Stderr};
+pub use global::GlobalRequest;
 
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpStream};
@@ -35,7 +38,8 @@ pub const FLUSH_CEILING_BASE: Duration = Duration::from_millis(250);
 pub const COLLECTION_DELAY: Duration = Duration::from_millis(8);
 /// Opens awaiting accept; beyond it the mux answers [`OPEN_ERR_RESOURCE`].
 pub const INCOMING_QUEUE: usize = 64;
-/// Unanswered requests per channel; beyond it the mux answers `false`.
+/// Unanswered requests per channel, and unanswered global requests per
+/// connection; beyond it the mux answers `false`.
 pub const REQUEST_QUEUE: usize = 16;
 /// The plaintext a send cipher state encrypts before the mux rekeys it.
 pub const REKEY_AFTER_BYTES: usize = 1 << 30;

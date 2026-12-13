@@ -31,7 +31,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::frame::{Frame, MAX_FRAME_SIZE, MAX_PAYLOAD, Params};
-use crate::mux::{COLLECTION_DELAY, Caps, Conn, Error, INITIAL_WINDOW, send_interval};
+use crate::mux::{
+    COLLECTION_DELAY, Caps, Conn, Error, GlobalRequest, INITIAL_WINDOW, send_interval,
+};
 use crate::noise::{self, LENGTH_PREFIX_SIZE, Session, TAG_SIZE};
 
 pub use channel::{Channel, Incoming, Request, Stderr};
@@ -197,6 +199,69 @@ impl Mux {
             state.check_open()?;
             if let Some(open) = state.incoming.pop_front() {
                 return Ok(Incoming::new(Arc::clone(&self.shared), open));
+            }
+            if Instant::now() >= deadline {
+                return Err(Error::TimedOut);
+            }
+            state = self.shared.wait_until(state, deadline);
+        }
+    }
+
+    /// Sends a global request and waits for its reply.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TimedOut`] (a late reply is dropped) and the
+    /// connection's error once it has ended.
+    pub fn global(
+        &self,
+        kind: &str,
+        params: Params,
+        timeout: Duration,
+    ) -> Result<(bool, Params), Error> {
+        let deadline = deadline(timeout);
+        let mut state = self.shared.lock();
+        state.check_open()?;
+        let id = state.add_global();
+        let request = Frame::Global {
+            id,
+            kind: kind.to_string(),
+            params,
+        };
+        self.shared.enqueue(&mut state, &request)?;
+        loop {
+            state.check_open()?;
+            if let Some(reply) = state.take_global_reply(id) {
+                return Ok(reply);
+            }
+            if Instant::now() >= deadline {
+                state.abandon_global(id);
+                return Err(Error::TimedOut);
+            }
+            state = self.shared.wait_until(state, deadline);
+        }
+    }
+
+    /// Waits for the peer's next global request.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::TimedOut`] and the connection's error once it has
+    /// ended.
+    pub fn accept_global(&self, timeout: Duration) -> Result<GlobalRequest, Error> {
+        let deadline = deadline(timeout);
+        let mut state = self.shared.lock();
+        loop {
+            state.check_open()?;
+            if let Some(request) = state.globals.pop_front() {
+                let shared = Arc::clone(&self.shared);
+                let id = request.id;
+                let reply = Box::new(move |ok: bool, params: Params| {
+                    let mut state = shared.lock();
+                    state.check_open()?;
+                    shared.enqueue(&mut state, &Frame::GlobalReply { id, ok, params })
+                });
+                return Ok(GlobalRequest::new(request.kind, request.params, reply));
             }
             if Instant::now() >= deadline {
                 return Err(Error::TimedOut);

@@ -30,3 +30,24 @@ phase 1 commit has no agent server or client and no `filemode/` yet.
 agent sessions. `interop/filemode-interop.sh <checkout>` compares
 `filemode_vectors.json` before it runs file mode between the two
 implementations.
+
+The fingerprint vectors come from noiseshell_go `main`, commit
+`46ae99894e37940f73595e15a72650141d3feafa6e586dc2b85fbb5670b10fd2`:
+`fingerprint/` came after phase 4.
+
+| File | Source | Read by |
+|---|---|---|
+| `fingerprint_vectors.json` | printed by `interop/go/fingerprintvectors` (Go's `fingerprint.Words` and `fingerprint.Show`, plain and in colour, for 24 digests) run in that checkout | `tests/fingerprint_vectors.rs` |
+
+`interop/fingerprint-vectors.sh <checkout>` regenerates it and compares
+it with this file.
+
+Port forwarding and the file mode CLI have no vector files: their params
+are checked against the spec's `direct_tcp` vector (`tests/forward.rs`),
+and `interop/forward-interop.sh <checkout>` runs them live against
+noiseshell_go's phase 4b merge (PR #8, `phase4-forwarding`), commit
+`b2a50cf0d96abccbce7f85a11fb9848129c6406bd58e29eaaf41b42a5d9af3ff`. That
+commit has `forward/`, `noisesh file` and the connection master's file
+relay, and still the XDG client and server file layout this crate reads;
+noiseshell_go later moved its files under `~/.noisesh`, which the
+fixture does not set up.

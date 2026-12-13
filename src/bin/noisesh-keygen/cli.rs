@@ -68,6 +68,9 @@ pub enum KeyCommand {
     Fingerprint {
         /// A private or public key file.
         file: PathBuf,
+        /// Also print the identicon and word phrase.
+        #[arg(long)]
+        visual: bool,
     },
 }
 

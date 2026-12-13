@@ -18,6 +18,9 @@ use noisesh::cancel::Cancel;
 use noisesh::channel::{self, Registry};
 use noisesh::config::{self, Listener as ListenerConfig};
 use noisesh::conn::{self, AcceptOptions, FileAuthorizer};
+use noisesh::filemode;
+use noisesh::fingerprint;
+use noisesh::forward;
 use noisesh::hostline;
 use noisesh::keyfile;
 use noisesh::log::{Level, Logger};
@@ -48,7 +51,7 @@ const ACCEPT_POLL: Duration = Duration::from_millis(500);
 #[command(name = NAME, disable_version_flag = true)]
 struct Cli {
     /// Server configuration file.
-    #[arg(long, default_value = "/etc/noisesh/noiseshd.toml")]
+    #[arg(long, global = true, default_value = "/etc/noisesh/noiseshd.toml")]
     config: PathBuf,
     /// Run every role in this process as the current user (phase 2).
     #[arg(long = "no-privsep")]
@@ -68,6 +71,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print the host key's identicon, fingerprint and words, as noisesh
+    /// shows them.
+    ///
+    /// A client connecting for the first time shows the same and asks
+    /// whether to trust the key: compare them, or read the words aloud.
+    Fingerprint,
     /// Print a shell completion script.
     #[command(hide = true)]
     Completion {
@@ -129,9 +138,13 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: &Cli) -> Result<(), Error> {
-    if let Some(Command::Completion { shell }) = cli.command {
-        clap_complete::generate(shell, &mut Cli::command(), NAME, &mut io::stdout());
-        return Ok(());
+    match cli.command {
+        Some(Command::Completion { shell }) => {
+            clap_complete::generate(shell, &mut Cli::command(), NAME, &mut io::stdout());
+            return Ok(());
+        }
+        Some(Command::Fingerprint) => return print_fingerprint(&cli.config),
+        None => {}
     }
     if cli.version {
         println!("{NAME} version {}", env!("CARGO_PKG_VERSION"));
@@ -280,6 +293,20 @@ fn parent(cli: &Cli) -> Result<(), Error> {
             },
             log: log.clone(),
         },
+        file_root: cfg.file.root_for(&user.home),
+        file_policy: filemode::Policy {
+            read_only: cfg.file.read_only,
+            allow: cfg.file.allow.clone(),
+            deny: cfg.file.deny.clone(),
+        },
+        forwarding: {
+            let (allow_local, allow_remote, gateway_ports) = cfg.forwarding.resolved();
+            forward::Policy {
+                allow_local,
+                allow_remote,
+                gateway_ports,
+            }
+        },
         log,
         cancel: cancel.clone(),
         connections: Mutex::new(0),
@@ -306,6 +333,10 @@ struct Shared {
     host_key: Arc<StaticKey>,
     authorizer: FileAuthorizer,
     session: ServerOptions,
+    /// The resolved `[file]` root, opened as the user per file channel.
+    file_root: PathBuf,
+    file_policy: filemode::Policy,
+    forwarding: forward::Policy,
     log: Logger,
     cancel: Cancel,
     connections: Mutex<usize>,
@@ -449,6 +480,44 @@ fn serve_connection(shared: &Arc<Shared>, server: conn::Server, remote: &str) {
             }),
         );
     }
+    {
+        let shared = Arc::clone(shared);
+        let sessions = Arc::clone(&sessions);
+        registry.register(
+            channel::TYPE_FILE,
+            Box::new(move |incoming| {
+                let handle = filemode::accept_channel(
+                    incoming,
+                    &shared.file_root,
+                    &shared.file_policy,
+                    &shared.log,
+                )?;
+                if let (Some(handle), Ok(mut s)) = (handle, sessions.lock()) {
+                    s.push(handle);
+                }
+                Ok(())
+            }),
+        );
+    }
+    // Port forwarding runs here, as the user: direct_tcp opens connect
+    // outward with the user's authority, tcpip_forward listens on the
+    // user's behalf (PLAN 3.3, phase 4b).
+    let forwards = Arc::new(forward::Server::new(shared.forwarding, shared.log.clone()));
+    {
+        let forwards = Arc::clone(&forwards);
+        registry.register(
+            channel::TYPE_DIRECT_TCP,
+            Box::new(move |incoming| Ok(forwards.open_direct(incoming)?)),
+        );
+    }
+    let globals = {
+        let (forwards, mux, cancel) = (
+            Arc::clone(&forwards),
+            Arc::clone(&mux),
+            shared.cancel.clone(),
+        );
+        thread::spawn(move || forwards.serve_globals(&mux, &cancel))
+    };
     let ended = loop {
         match mux.accept(ACCEPT_POLL) {
             Ok(incoming) => {
@@ -470,10 +539,31 @@ fn serve_connection(shared: &Arc<Shared>, server: conn::Server, remote: &str) {
     for h in handles {
         let _ = h.join();
     }
+    let _ = globals.join();
     if ended != MuxError::Closed && !shared.cancel.is_cancelled() {
         shared
             .log
             .debug("connection ended", &[("remote", &remote), ("err", &ended)]);
     }
     mux.close();
+}
+
+/// `noiseshd fingerprint`: the host key's identicon, fingerprint and
+/// words, in colour on a colour terminal.
+fn print_fingerprint(config_path: &std::path::Path) -> Result<(), Error> {
+    let cfg = config::load_server(config_path)?;
+    let path = std::path::Path::new(&cfg.host_key);
+    let file = keyfile::load(path).map_err(|source| Error::HostKey {
+        path: cfg.host_key.clone(),
+        source,
+    })?;
+    let fp = file.header.fingerprint();
+    let shown = fingerprint::show(
+        &fp,
+        &file.header.scheme,
+        fingerprint::use_colour(io::stdout()),
+    )
+    .map_err(|e| Error::Io(io::Error::other(e)))?;
+    io::stdout().write_all(shown.as_bytes())?;
+    Ok(())
 }

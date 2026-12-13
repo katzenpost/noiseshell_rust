@@ -33,7 +33,10 @@ pub use channel::{Channel, Incoming, Request, Stderr};
 
 use crate::chanfsm::{Event, EventKind};
 use crate::frame::{Frame, Params};
-use crate::mux::{Caps, Error, INCOMING_QUEUE, INITIAL_WINDOW, OPEN_ERR_RESOURCE, REKEY_INTERVAL};
+use crate::mux::{
+    Caps, Error, GlobalRequest, INCOMING_QUEUE, INITIAL_WINDOW, OPEN_ERR_RESOURCE, REKEY_INTERVAL,
+    REQUEST_QUEUE,
+};
 use crate::noise::{CONTROL_STREAM_ID, Direction, Session};
 use channel::ChannelCore;
 use record::{ReadError, RecordReader, RecordWriter};
@@ -121,8 +124,21 @@ struct MuxCore {
 struct MuxState {
     channels: HashMap<u32, Arc<ChannelCore>>,
     incoming: VecDeque<Incoming>,
+    /// The peer's global requests waiting for accept_global.
+    globals: VecDeque<(u32, String, Params)>,
+    /// The answers to this side's global requests, by id.
+    global_replies: HashMap<u32, GlobalSlot>,
+    next_global: u32,
     closed: Option<Error>,
     pongs: u64,
+}
+
+/// Where one of this side's global requests stands.
+enum GlobalSlot {
+    Waiting,
+    /// The requester gave up; the reply is dropped when it comes.
+    Abandoned,
+    Arrived(bool, Params),
 }
 
 impl Mux {
@@ -157,6 +173,9 @@ impl Mux {
             state: Mutex::new(MuxState {
                 channels: HashMap::new(),
                 incoming: VecDeque::new(),
+                globals: VecDeque::new(),
+                global_replies: HashMap::new(),
+                next_global: 0,
                 closed: None,
                 pongs: 0,
             }),
@@ -232,6 +251,95 @@ impl Mux {
             }
             if let Some(e) = &state.closed {
                 return Err(e.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(Error::TimedOut);
+            }
+            state = self
+                .core
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Sends a global request on the control stream and waits for its
+    /// reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`] (a late reply is dropped), and the connection's
+    /// error once it has ended.
+    pub fn global(
+        &self,
+        kind: &str,
+        params: Params,
+        timeout: Duration,
+    ) -> Result<(bool, Params), Error> {
+        let deadline = deadline(timeout);
+        let id = {
+            let mut state = self.core.lock();
+            if let Some(e) = &state.closed {
+                return Err(e.clone());
+            }
+            state.next_global = state.next_global.wrapping_add(1);
+            let id = state.next_global;
+            state.global_replies.insert(id, GlobalSlot::Waiting);
+            id
+        };
+        let request = Frame::Global {
+            id,
+            kind: kind.to_string(),
+            params,
+        };
+        if let Err(e) = self.core.send_control(&request) {
+            self.core.lock().global_replies.remove(&id);
+            return Err(e);
+        }
+        let mut state = self.core.lock();
+        loop {
+            if matches!(state.global_replies.get(&id), Some(GlobalSlot::Arrived(..)))
+                && let Some(GlobalSlot::Arrived(ok, params)) = state.global_replies.remove(&id)
+            {
+                return Ok((ok, params));
+            }
+            if let Some(e) = &state.closed {
+                return Err(e.clone());
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                state.global_replies.insert(id, GlobalSlot::Abandoned);
+                return Err(Error::TimedOut);
+            }
+            state = self
+                .core
+                .changed
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    /// Waits for the peer's next global request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`], and the connection's error once it has ended.
+    pub fn accept_global(&self, timeout: Duration) -> Result<GlobalRequest, Error> {
+        let deadline = deadline(timeout);
+        let mut state = self.core.lock();
+        loop {
+            if let Some(e) = &state.closed {
+                return Err(e.clone());
+            }
+            if let Some((id, kind, params)) = state.globals.pop_front() {
+                let core = Arc::clone(&self.core);
+                let reply = Box::new(move |ok: bool, params: Params| {
+                    core.send_control(&Frame::GlobalReply { id, ok, params })
+                });
+                return Ok(GlobalRequest::new(kind, params, reply));
             }
             let now = Instant::now();
             if now >= deadline {
@@ -347,6 +455,7 @@ impl MuxCore {
             }
             state.closed = Some(e);
             state.incoming.clear();
+            state.globals.clear();
             state.channels.values().cloned().collect()
         };
         self.changed.notify_all();
@@ -405,14 +514,41 @@ impl MuxCore {
                 self.changed.notify_all();
                 Ok(())
             }
-            // No global requests are defined in v1.
-            Frame::Global { id, .. } => self.send_control(&Frame::GlobalReply {
-                id,
-                ok: false,
-                params: Vec::new(),
-            }),
-            // None are outstanding.
-            Frame::GlobalReply { .. } => Ok(()),
+            Frame::Global { id, kind, params } => {
+                let mut state = self.lock();
+                if state.globals.len() >= REQUEST_QUEUE {
+                    drop(state);
+                    return self.send_control(&Frame::GlobalReply {
+                        id,
+                        ok: false,
+                        params: Vec::new(),
+                    });
+                }
+                state.globals.push_back((id, kind, params));
+                drop(state);
+                self.changed.notify_all();
+                Ok(())
+            }
+            Frame::GlobalReply { id, ok, params } => {
+                let mut state = self.lock();
+                match state.global_replies.get(&id) {
+                    Some(GlobalSlot::Waiting) => {
+                        state
+                            .global_replies
+                            .insert(id, GlobalSlot::Arrived(ok, params));
+                        drop(state);
+                        self.changed.notify_all();
+                        Ok(())
+                    }
+                    Some(GlobalSlot::Abandoned) => {
+                        state.global_replies.remove(&id);
+                        Ok(())
+                    }
+                    _ => Err(Error::Protocol(format!(
+                        "reply to unknown global request {id}"
+                    ))),
+                }
+            }
             other => Err(Error::Protocol(format!(
                 "frame {:?} on the control stream",
                 other.kind()

@@ -227,6 +227,8 @@ pub struct Fixture {
     pub host_line: String,
     pub user: String,
     pub proxy: Option<socks5::Server>,
+    /// The server's `[file]` root, when the fixture configures one.
+    pub file_root: PathBuf,
     daemon: Child,
     daemon_log: Arc<Mutex<String>>,
 }
@@ -275,6 +277,20 @@ fn keygen(bins: &Bins, config_home: &Path, data_home: &Path, args: &[&str], stdi
 /// Builds the configurations, starts noiseshd and records its host key on
 /// the client side.
 pub fn start(server: &Bins, client: &Bins, transport: &str, proto: Proto) -> Fixture {
+    start_with(server, client, transport, proto, None)
+}
+
+/// As [`start`]; with `file` the server config gets a `[file]` table
+/// rooted at a fresh directory ([`Fixture::file_root`]) with `file`
+/// appended to it (more `[file]` keys, or further tables). Without it the
+/// config has no `[file]` table, which servers before phase 4 refuse.
+pub fn start_with(
+    server: &Bins,
+    client: &Bins,
+    transport: &str,
+    proto: Proto,
+    file: Option<&str>,
+) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let server_cfg = root.path().join("server-config");
     let client_cfg = root.path().join("client-config");
@@ -342,11 +358,16 @@ pub fn start(server: &Bins, client: &Bins, transport: &str, proto: Proto) -> Fix
         "socks" => ("tcp:127.0.0.1:0", "tcp", Some(socks5::Server::start())),
         _ => ("127.0.0.1:0", "quic", None),
     };
-    let server_toml = format!(
+    let mut server_toml = format!(
         "host_key = {:?}\nprotocols = {:?}\n\n[[listener]]\ntransport = {listen_transport:?}\nlisten = {listen:?}\nprotocol = {PROTO_NAME:?}\n",
         p(&host_key),
         p(&server_dir.join("protocols")),
     );
+    let file_root = root.path().join("file-root");
+    if let Some(extra) = file {
+        std::fs::create_dir_all(&file_root).unwrap();
+        server_toml.push_str(&format!("\n[file]\nroot = {:?}\n{extra}", p(&file_root)));
+    }
     let config_path = server_dir.join("noiseshd.toml");
     std::fs::write(&config_path, server_toml).unwrap();
 
@@ -388,6 +409,7 @@ pub fn start(server: &Bins, client: &Bins, transport: &str, proto: Proto) -> Fix
         host_line: String::new(),
         user,
         proxy,
+        file_root,
         daemon,
         daemon_log,
     };

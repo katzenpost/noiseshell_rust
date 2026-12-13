@@ -91,3 +91,22 @@ impl Read for Reader<'_> {
         self.0.read(buf)
     }
 }
+
+impl Transport for crate::mux::Channel {
+    fn read(&self, buf: &mut [u8]) -> io::Result<usize> {
+        Ok(self.receive(buf)?)
+    }
+
+    fn write_all(&self, mut buf: &[u8]) -> io::Result<()> {
+        while !buf.is_empty() {
+            let n = self.send(buf)?;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+
+    fn close(&self) {
+        // As for the in-band channel: only a mux that has ended fails it.
+        let _ = crate::mux::Channel::close(self);
+    }
+}

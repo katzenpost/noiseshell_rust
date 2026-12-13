@@ -13,7 +13,10 @@
 //! `{0: kind, 1: body}`. [`KIND_REQUEST`] (client to master, once, with
 //! the three descriptors on the same sendmsg), [`KIND_WINCH`] (client to
 //! master, any number) and [`KIND_EXIT`] (master to client, once, ending
-//! the exchange).
+//! the exchange). A [`KIND_FILE`] request instead (no descriptors) asks
+//! for a file channel: the master answers with one exit record, code 0
+//! or an error, after which the socket carries the file protocol bytes
+//! in both directions.
 
 mod client;
 mod server;
@@ -22,7 +25,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub use client::{MasterClient, connect};
-pub use server::{Handler, MasterServer, PassedStdin};
+pub use server::{FileOpener, Handler, MasterServer, NO_FILE_CHANNEL, PassedStdin};
 
 use crate::cbor::{self, IntMap, Limits, Value};
 use crate::channel::{self, Body, Env, Pty, Winch};
@@ -42,6 +45,9 @@ pub const KIND_REQUEST: u8 = 1;
 pub const KIND_WINCH: u8 = 2;
 /// The exit code, ending the exchange.
 pub const KIND_EXIT: u8 = 3;
+/// A thin client's request for a file channel: no descriptors travel
+/// with it.
+pub const KIND_FILE: u8 = 4;
 /// The longest record.
 pub const MAX_MESSAGE: usize = 64 * 1024;
 /// How many descriptors a request carries: 0, 1 and 2.
@@ -150,6 +156,11 @@ fn record(kind: u8, body: Value) -> Result<Vec<u8>, Error> {
     out.extend_from_slice(&len.to_be_bytes());
     out.extend_from_slice(&encoded);
     Ok(out)
+}
+
+/// The file channel request: an empty body, as Go encodes `struct{}{}`.
+fn encode_file_request() -> Result<Vec<u8>, Error> {
+    record(KIND_FILE, IntMap::build(Vec::new()))
 }
 
 impl Request {
@@ -325,5 +336,10 @@ mod tests {
         .unwrap();
         let (_, body) = decode_record(&bad[2..]).unwrap();
         assert!(Exit::decode(body).is_err());
+        // The file request is Go's encode(KindFile, struct{}{}).
+        assert_eq!(
+            encode_file_request().unwrap(),
+            [0, 5, 0xa2, 0, KIND_FILE, 1, 0xa0]
+        );
     }
 }

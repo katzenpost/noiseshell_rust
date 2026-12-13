@@ -17,12 +17,13 @@ use rustix::io::{FdFlags, fcntl_setfd};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg};
 
 use super::{
-    Error, Exit, KIND_REQUEST, KIND_WINCH, MAX_MESSAGE, PASSED_FDS, Request, SOCKET_MODE,
-    decode_record, decode_winch, protocol, read_record,
+    Error, Exit, KIND_FILE, KIND_REQUEST, KIND_WINCH, MAX_MESSAGE, PASSED_FDS, Request,
+    SOCKET_MODE, decode_record, decode_winch, protocol, read_record,
 };
 use crate::cancel::Cancel;
 use crate::channel::Winch;
-use crate::session::{Blocking, Stdio};
+use crate::mux::Channel;
+use crate::session::{Blocking, EXIT_NO_STATUS, Stdio};
 use crate::{sys, unixsock};
 
 /// The master's view of a socket ownership failure.
@@ -42,6 +43,13 @@ const POLL_TICK: Duration = Duration::from_millis(200);
 /// failed, why. `cancel` fires when the thin client goes away.
 pub type Handler = Arc<dyn Fn(Request, Stdio, Receiver<Winch>, &Cancel) -> Exit + Send + Sync>;
 
+/// Opens a file channel on the master's connection for a thin client's
+/// [`KIND_FILE`] request.
+pub type FileOpener = Arc<dyn Fn() -> Result<Channel, crate::mux::Error> + Send + Sync>;
+
+/// The exit error of a file request to a master that serves none.
+pub const NO_FILE_CHANNEL: &str = "master: file channels are not available on this connection";
+
 /// A listening master. [`MasterServer::serve`] runs on a thread of its
 /// own; [`MasterServer::close`] ends it.
 pub struct MasterServer {
@@ -54,6 +62,8 @@ pub struct MasterServer {
     wake: (OwnedFd, Mutex<Option<OwnedFd>>),
     active: Mutex<usize>,
     idle: Condvar,
+    /// Serves [`KIND_FILE`] requests; none refuses them.
+    files: Option<FileOpener>,
 }
 
 impl std::fmt::Debug for MasterServer {
@@ -85,7 +95,16 @@ impl MasterServer {
             wake: (wake_read, Mutex::new(Some(wake_write))),
             active: Mutex::new(0),
             idle: Condvar::new(),
+            files: None,
         })
+    }
+
+    /// Serves thin clients' file requests with `opener`; set before
+    /// [`MasterServer::serve`].
+    #[must_use]
+    pub fn with_files(mut self, opener: FileOpener) -> MasterServer {
+        self.files = Some(opener);
+        self
     }
 
     /// The socket's path.
@@ -135,7 +154,7 @@ impl MasterServer {
             let server = Arc::clone(self);
             let handler = Arc::clone(handler);
             thread::spawn(move || {
-                let _ = serve_one(socket, &handler);
+                let _ = serve_one(socket, &handler, server.files.as_ref());
                 let mut active = server.active.lock().unwrap_or_else(PoisonError::into_inner);
                 *active -= 1;
                 if *active == 0 {
@@ -175,11 +194,19 @@ impl Drop for MasterServer {
 }
 
 /// The master's end of one thin client: receive the request and its
-/// descriptors, run the session, send the exit record.
-fn serve_one(mut socket: UnixStream, handler: &Handler) -> Result<(), Error> {
+/// descriptors, run the session, send the exit record; a file request
+/// instead bridges the socket to a file channel.
+fn serve_one(
+    mut socket: UnixStream,
+    handler: &Handler,
+    files: Option<&FileOpener>,
+) -> Result<(), Error> {
     socket.set_nonblocking(false)?;
     unixsock::check_peer(&socket, sys::uid()).map_err(from_unixsock)?;
-    let (request, fds, rest) = receive_request(&socket)?;
+    let (request, fds, rest) = match receive_request(&socket)? {
+        First::Session(request, fds, rest) => (request, fds, rest),
+        First::File(rest) => return bridge_file(socket, &rest, files),
+    };
     let [stdin, stdout, stderr]: [OwnedFd; PASSED_FDS] =
         fds.try_into().map_err(|_| protocol("descriptor count"))?;
     let cancel = Cancel::new();
@@ -222,9 +249,17 @@ fn serve_one(mut socket: UnixStream, handler: &Handler) -> Result<(), Error> {
     Ok(())
 }
 
-/// Reads the first record with its ancillary descriptors; returns the
-/// bytes that followed it in the same read.
-fn receive_request(socket: &UnixStream) -> Result<(Request, Vec<OwnedFd>, Vec<u8>), Error> {
+/// A thin client's first message.
+enum First {
+    /// A session request, its descriptors, and the bytes that followed it
+    /// in the same read.
+    Session(Request, Vec<OwnedFd>, Vec<u8>),
+    /// A file channel request (no descriptors), and the bytes after it.
+    File(Vec<u8>),
+}
+
+/// Reads the first record with its ancillary descriptors.
+fn receive_request(socket: &UnixStream) -> Result<First, Error> {
     let mut buf = vec![0u8; MAX_MESSAGE + 2];
     let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(8))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
@@ -245,12 +280,6 @@ fn receive_request(socket: &UnixStream) -> Result<(Request, Vec<OwnedFd>, Vec<u8
     for fd in &fds {
         let _ = fcntl_setfd(fd, FdFlags::CLOEXEC);
     }
-    if fds.len() != PASSED_FDS {
-        return Err(protocol(format!(
-            "{} descriptors, want {PASSED_FDS}",
-            fds.len()
-        )));
-    }
     let mut n = received.bytes;
     if n < 2 {
         return Err(protocol("short first message"));
@@ -265,11 +294,21 @@ fn receive_request(socket: &UnixStream) -> Result<(Request, Vec<OwnedFd>, Vec<u8
         n += m;
     }
     let (kind, body) = decode_record(&buf[2..2 + size])?;
+    let rest = buf[2 + size..n].to_vec();
+    if kind == KIND_FILE && fds.is_empty() {
+        return Ok(First::File(rest));
+    }
     if kind != KIND_REQUEST {
         return Err(protocol(format!("first message is kind {kind}")));
     }
+    if fds.len() != PASSED_FDS {
+        return Err(protocol(format!(
+            "{} descriptors, want {PASSED_FDS}",
+            fds.len()
+        )));
+    }
     let request = Request::decode(body)?;
-    Ok((request, fds, buf[2 + size..n].to_vec()))
+    Ok(First::Session(request, fds, rest))
 }
 
 /// A passed-in stdin: reads wait in `poll` so the master can stop them
@@ -329,4 +368,48 @@ impl AsFd for PassedStdin {
     fn as_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         self.file.as_fd()
     }
+}
+
+/// Answers a file request: an exit record with code 0 and then the file
+/// protocol bytes between the socket and a new file channel until either
+/// side ends, or an exit record with the error.
+fn bridge_file(
+    mut socket: UnixStream,
+    rest: &[u8],
+    files: Option<&FileOpener>,
+) -> Result<(), Error> {
+    let fail = |mut socket: UnixStream, error: String| -> Result<(), Error> {
+        let exit = Exit {
+            code: EXIT_NO_STATUS,
+            error,
+        };
+        socket.write_all(&exit.encode()?)?;
+        Ok(())
+    };
+    let Some(open) = files else {
+        return fail(socket, NO_FILE_CHANNEL.to_string());
+    };
+    let ch = match open() {
+        Ok(ch) => ch,
+        Err(e) => return fail(socket, e.to_string()),
+    };
+    socket.write_all(&Exit::default().encode()?)?;
+    if !rest.is_empty() {
+        (&ch).write_all(rest)?;
+    }
+    // Either direction's end ends both, as Go's bridge returns at the
+    // first copy to finish.
+    let end = |socket: &UnixStream, ch: &Channel| {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+        let _ = ch.close();
+    };
+    thread::scope(|s| {
+        s.spawn(|| {
+            let _ = io::copy(&mut &socket, &mut &ch);
+            end(&socket, &ch);
+        });
+        let _ = io::copy(&mut &ch, &mut &socket);
+        end(&socket, &ch);
+    });
+    Ok(())
 }

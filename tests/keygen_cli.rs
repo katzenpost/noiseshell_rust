@@ -146,6 +146,16 @@ fn passphrase_file_and_key_subcommands() {
         succeed(&["key", "fingerprint", &format!("{}.pub", path(&out))]),
         format!("{} MLKEM768-X25519\n", file.header.fingerprint())
     );
+    // --visual adds the identicon and words, without colour off a terminal.
+    let fp = file.header.fingerprint();
+    assert_eq!(
+        succeed(&["key", "fingerprint", "--visual", path(&out)]),
+        format!(
+            "{fp} MLKEM768-X25519\n{}words: {}\n",
+            noisesh::fingerprint::art(&fp, false).unwrap(),
+            noisesh::fingerprint::words(&fp).unwrap()
+        )
+    );
 
     let new_pass = dir.path().join("newpass");
     fs::write(&new_pass, "s3cret").unwrap();

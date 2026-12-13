@@ -5,6 +5,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use noisesh::config;
+use noisesh::fingerprint;
 use noisesh::keyfile::{
     self, AMBIGUOUS, DEFAULT_ARGON2_THREADS, KdfParams, Key, KeyKind, MAX_PEM_SIZE,
 };
@@ -61,8 +62,10 @@ pub fn public(path: &Path, out: &mut impl Write) -> Result<(), Error> {
     Ok(())
 }
 
-/// `key fingerprint`: of a private key file, or else of a public one.
-pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
+/// `key fingerprint`: of a private key file, or else of a public one;
+/// with `visual`, the identicon and words follow, in colour on a colour
+/// terminal.
+pub fn fingerprint(path: &Path, visual: bool, out: &mut impl Write) -> Result<(), Error> {
     let mut bytes = Vec::new();
     fs::File::open(path)
         .and_then(|file| file.take(MAX_PEM_SIZE + 1).read_to_end(&mut bytes))
@@ -80,8 +83,7 @@ pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
         if !header.comment.is_empty() {
             line = format!("{line} {}", header.comment);
         }
-        writeln!(out, "{line}")?;
-        return Ok(());
+        return print_fingerprint(out, &line, &header.fingerprint(), visual);
     }
     let readings = keyfile::parse_public_pem_any_kind(&bytes)?;
     let public = &readings[0];
@@ -94,7 +96,26 @@ pub fn fingerprint(path: &Path, out: &mut impl Write) -> Result<(), Error> {
         // The fingerprint is the same either way; the kind is not known.
         line = format!("{line} ({AMBIGUOUS})");
     }
+    let fp = keyfile::fingerprint(&public.scheme, &public.public);
+    print_fingerprint(out, &line, &fp, visual)
+}
+
+/// Writes `line` and, with `visual`, the identicon and words.
+fn print_fingerprint(
+    out: &mut impl Write,
+    line: &str,
+    fp: &str,
+    visual: bool,
+) -> Result<(), Error> {
     writeln!(out, "{line}")?;
+    if !visual {
+        return Ok(());
+    }
+    let colour = fingerprint::use_colour(std::io::stdout());
+    let invalid = |e: fingerprint::Error| keyfile::Error::Format(e.to_string());
+    let art = fingerprint::art(fp, colour).map_err(invalid)?;
+    let words = fingerprint::words(fp).map_err(invalid)?;
+    writeln!(out, "{art}words: {words}")?;
     Ok(())
 }
 

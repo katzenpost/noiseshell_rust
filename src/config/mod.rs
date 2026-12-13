@@ -59,6 +59,14 @@ pub const DIR_MODE: u32 = 0o700;
 /// The env allowlist when `accept_env` is absent: what git sends with
 /// `-o SendEnv=GIT_PROTOCOL`.
 pub const DEFAULT_ACCEPT_ENV: &[&str] = &["GIT_PROTOCOL"];
+/// The `[file]` root when none is configured: the account's home.
+pub const DEFAULT_FILE_ROOT: &str = "~";
+/// `[forwarding]` defaults: sshd's AllowTcpForwarding yes ...
+pub const DEFAULT_FORWARDING_ALLOW_LOCAL: bool = true;
+/// ... for both directions ...
+pub const DEFAULT_FORWARDING_ALLOW_REMOTE: bool = true;
+/// ... and GatewayPorts no.
+pub const DEFAULT_FORWARDING_GATEWAY_PORTS: bool = false;
 
 /// Why a directory cannot be found.
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +87,9 @@ pub enum Error {
     /// A server configuration without a usable listener.
     #[error("config: no [[listener]] with a listen address; refusing to guess{0}")]
     NoListener(String),
+    /// A `[file]` root that is neither `~`, `~/...` nor absolute.
+    #[error("config: [file] root must be \"~\", \"~/<dir>\" or an absolute path: {0:?}")]
+    FileRoot(String),
     /// A protocol name that is not a plain file name.
     #[error("config: protocol name must not contain a path separator: {0:?}")]
     ProtocolName(String),
@@ -182,6 +193,94 @@ pub struct Server {
     /// AcceptEnv); absent is [`DEFAULT_ACCEPT_ENV`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accept_env: Option<Vec<String>>,
+    /// The `[file]` table: the file mode root and policy.
+    #[serde(skip_serializing_if = "File::is_empty")]
+    pub file: File,
+    /// The `[forwarding]` table: sshd's AllowTcpForwarding and
+    /// GatewayPorts, minimal.
+    #[serde(skip_serializing_if = "Forwarding::is_empty")]
+    pub forwarding: Forwarding,
+}
+
+/// The `[file]` table of `noiseshd.toml` (PLAN section 3.4): the directory
+/// the file channel is confined to, per account, and sftp-server's policy
+/// knobs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct File {
+    /// The permitted root: [`DEFAULT_FILE_ROOT`] (`~`, the account's
+    /// home), `~/sub` under it, or an absolute path shared by every
+    /// account.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub root: String,
+    /// Refuses every writing operation.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub read_only: bool,
+    /// When set, the only operations served (op names of spec section
+    /// 6.3).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Operations refused, applied first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+impl File {
+    fn is_empty(&self) -> bool {
+        *self == File::default()
+    }
+
+    /// The file root for an account with home directory `home`.
+    #[must_use]
+    pub fn root_for(&self, home: &str) -> PathBuf {
+        let root = if self.root.is_empty() {
+            DEFAULT_FILE_ROOT
+        } else {
+            &self.root
+        };
+        if root == DEFAULT_FILE_ROOT {
+            return PathBuf::from(home);
+        }
+        match root.strip_prefix("~/") {
+            Some(sub) => Path::new(home).join(sub),
+            None => PathBuf::from(root),
+        }
+    }
+}
+
+/// The `[forwarding]` table. Absent keys take the defaults
+/// ([`DEFAULT_FORWARDING_ALLOW_LOCAL`] and friends), which is why the
+/// fields are options.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Forwarding {
+    /// Permits `direct_tcp` channels (the client's `-L` and `-D`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_local: Option<bool>,
+    /// Permits `tcpip_forward` (the client's `-R`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allow_remote: Option<bool>,
+    /// Lets a remote forward bind to other than loopback.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gateway_ports: Option<bool>,
+}
+
+impl Forwarding {
+    fn is_empty(&self) -> bool {
+        *self == Forwarding::default()
+    }
+
+    /// The three settings with the defaults filled in: allow local,
+    /// allow remote, gateway ports.
+    #[must_use]
+    pub fn resolved(&self) -> (bool, bool, bool) {
+        (
+            self.allow_local.unwrap_or(DEFAULT_FORWARDING_ALLOW_LOCAL),
+            self.allow_remote.unwrap_or(DEFAULT_FORWARDING_ALLOW_REMOTE),
+            self.gateway_ports
+                .unwrap_or(DEFAULT_FORWARDING_GATEWAY_PORTS),
+        )
+    }
 }
 
 /// One `[[listener]]` entry.
@@ -212,6 +311,13 @@ impl Server {
         }
         if self.accept_env.is_none() {
             self.accept_env = Some(DEFAULT_ACCEPT_ENV.iter().map(ToString::to_string).collect());
+        }
+        if self.file.root.is_empty() {
+            self.file.root = DEFAULT_FILE_ROOT.to_string();
+        }
+        let root = &self.file.root;
+        if root != DEFAULT_FILE_ROOT && !root.starts_with("~/") && !Path::new(root).is_absolute() {
+            return Err(Error::FileRoot(root.clone()));
         }
         if self.listeners.is_empty() {
             return Err(Error::NoListener(String::new()));
