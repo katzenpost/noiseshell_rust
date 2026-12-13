@@ -324,7 +324,7 @@ differences remain; none is visible on the wire to a Go peer.
 
 ### File mode in the binaries
 
-- The session role (every role's process under `--no-privsep`) opens
+- The session role (the one process under `--no-privsep`) opens
   the `[file]` root per file channel with the account's authority, as
   Go's session role does, and refuses the channel with Go's message when
   it cannot.
