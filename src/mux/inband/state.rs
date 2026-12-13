@@ -33,6 +33,11 @@ pub(super) struct State {
     next_id: u32,
     /// The peer's opens waiting for accept.
     pub(super) incoming: VecDeque<IncomingOpen>,
+    /// The peer's global requests waiting for accept_global.
+    pub(super) globals: VecDeque<PeerRequest>,
+    /// The answers to this side's global requests, by id.
+    global_replies: HashMap<u32, ReplySlot>,
+    next_global: u32,
     /// Why the connection ended, once it has.
     pub(super) closed: Option<Error>,
     /// Flushes asked for and flushes done, as generation counters.
@@ -222,6 +227,9 @@ impl State {
             channels: HashMap::new(),
             next_id: 0,
             incoming: VecDeque::new(),
+            globals: VecDeque::new(),
+            global_replies: HashMap::new(),
+            next_global: 0,
             closed: None,
             flush_requests: 0,
             flushes_done: 0,
@@ -352,20 +360,36 @@ impl State {
             Frame::Reply { ch, id, ok, params } => {
                 self.peer_channel(ch)?.take_reply(id, ok, params)?;
             }
-            Frame::Global { id, .. } => {
-                // No global requests are defined in v1.
-                let refusal = Frame::GlobalReply {
-                    id,
-                    ok: false,
-                    params: Vec::new(),
-                };
-                self.enqueue(&refusal)?;
+            Frame::Global { id, kind, params } => {
+                if self.globals.len() >= REQUEST_QUEUE {
+                    let refusal = Frame::GlobalReply {
+                        id,
+                        ok: false,
+                        params: Vec::new(),
+                    };
+                    return self.enqueue(&refusal);
+                }
+                self.globals.push_back(PeerRequest { id, kind, params });
             }
+            Frame::GlobalReply { id, ok, params } => match self.global_replies.get(&id) {
+                Some(ReplySlot::Waiting) => {
+                    self.global_replies
+                        .insert(id, ReplySlot::Arrived { ok, params });
+                }
+                Some(ReplySlot::Abandoned) => {
+                    self.global_replies.remove(&id);
+                }
+                _ => {
+                    return Err(Error::Protocol(format!(
+                        "reply to unknown global request {id}"
+                    )));
+                }
+            },
             Frame::Ping => self.enqueue(&Frame::Pong)?,
             Frame::Pong => self.pongs += 1,
-            // The receiving thread rekeys after the record; none are
-            // outstanding; echo_ack is phase 5.
-            Frame::Rekey | Frame::GlobalReply { .. } | Frame::EchoAck { .. } => {}
+            // The receiving thread rekeys after the record; echo_ack is
+            // phase 5.
+            Frame::Rekey | Frame::EchoAck { .. } => {}
         }
         Ok(())
     }
@@ -382,6 +406,36 @@ impl State {
         match &self.closed {
             Some(reason) => Err(reason.clone()),
             None => Ok(()),
+        }
+    }
+
+    /// Registers one of this side's global requests and returns its id.
+    pub(super) fn add_global(&mut self) -> u32 {
+        self.next_global = self.next_global.wrapping_add(1);
+        let id = self.next_global;
+        self.global_replies.insert(id, ReplySlot::Waiting);
+        id
+    }
+
+    /// Takes the answer to one of this side's global requests once it has
+    /// arrived.
+    pub(super) fn take_global_reply(&mut self, id: u32) -> Option<(bool, Params)> {
+        if !matches!(
+            self.global_replies.get(&id),
+            Some(ReplySlot::Arrived { .. })
+        ) {
+            return None;
+        }
+        match self.global_replies.remove(&id) {
+            Some(ReplySlot::Arrived { ok, params }) => Some((ok, params)),
+            _ => None,
+        }
+    }
+
+    /// Gives up on a global request: its answer is dropped when it comes.
+    pub(super) fn abandon_global(&mut self, id: u32) {
+        if let Some(slot) = self.global_replies.get_mut(&id) {
+            *slot = ReplySlot::Abandoned;
         }
     }
 
@@ -575,31 +629,61 @@ mod tests {
         Ok(sent)
     }
 
+    fn global(id: u32) -> Frame {
+        Frame::Global {
+            id,
+            kind: "x".into(),
+            params: vec![],
+        }
+    }
+
     #[test]
     fn connection_frames() {
         let mut state = State::new();
-        let sent = answers(
-            &mut state,
-            vec![
-                Frame::Ping,
-                Frame::Global {
-                    id: 4,
-                    kind: "x".into(),
-                    params: vec![],
-                },
-            ],
-        );
+        let sent = answers(&mut state, vec![Frame::Ping, global(4)]);
+        // The global waits for accept_global; only the pong goes out.
+        assert_eq!(sent.unwrap(), [Frame::Pong]);
+        assert_eq!(state.globals.len(), 1);
+        assert_eq!(state.globals[0].id, 4);
+    }
+
+    #[test]
+    fn globals_beyond_the_queue_are_refused() {
+        let mut state = State::new();
+        let frames = (1..=u32::try_from(REQUEST_QUEUE).unwrap() + 1)
+            .map(global)
+            .collect();
+        let sent = answers(&mut state, frames).unwrap();
+        assert_eq!(state.globals.len(), REQUEST_QUEUE);
         assert_eq!(
-            sent.unwrap(),
-            [
-                Frame::Pong,
-                Frame::GlobalReply {
-                    id: 4,
-                    ok: false,
-                    params: vec![]
-                }
-            ]
+            sent,
+            [Frame::GlobalReply {
+                id: u32::try_from(REQUEST_QUEUE).unwrap() + 1,
+                ok: false,
+                params: vec![]
+            }]
         );
+    }
+
+    #[test]
+    fn global_replies_match_requests() {
+        let mut state = State::new();
+        let id = state.add_global();
+        let abandoned = state.add_global();
+        state.abandon_global(abandoned);
+        let reply = |id| Frame::GlobalReply {
+            id,
+            ok: true,
+            params: vec![0xa0],
+        };
+        answers(&mut state, vec![reply(abandoned), reply(id)]).unwrap();
+        assert_eq!(state.take_global_reply(id), Some((true, vec![0xa0])));
+        assert_eq!(state.take_global_reply(id), None);
+        // A reply nobody asked for, or a second one, is a violation.
+        assert!(matches!(
+            answers(&mut state, vec![reply(id)]),
+            Err(Error::Protocol(_))
+        ));
     }
 
     #[test]

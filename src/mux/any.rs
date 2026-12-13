@@ -5,7 +5,7 @@
 use std::io::{self, Read, Write};
 use std::time::Duration;
 
-use super::{Error, inband, native};
+use super::{Error, GlobalRequest, inband, native};
 use crate::frame::Params;
 
 /// A multiplexer over one authenticated connection.
@@ -103,6 +103,36 @@ impl Mux {
         match self {
             Mux::Inband(m) => m.accept(timeout).map(Incoming::Inband),
             Mux::Native(m) => m.accept(timeout).map(Incoming::Native),
+        }
+    }
+
+    /// Sends a connection-wide request (RFC 4254 global request) and waits
+    /// for the reply.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`], or the connection's error once it has ended.
+    pub fn global(
+        &self,
+        kind: &str,
+        params: Params,
+        timeout: Duration,
+    ) -> Result<(bool, Params), Error> {
+        match self {
+            Mux::Inband(m) => m.global(kind, params, timeout),
+            Mux::Native(m) => m.global(kind, params, timeout),
+        }
+    }
+
+    /// Waits for the peer's next global request.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::TimedOut`], or the connection's error once it has ended.
+    pub fn accept_global(&self, timeout: Duration) -> Result<GlobalRequest, Error> {
+        match self {
+            Mux::Inband(m) => m.accept_global(timeout),
+            Mux::Native(m) => m.accept_global(timeout),
         }
     }
 

@@ -321,6 +321,53 @@ fn healthy(f: Factory) {
     assert_eq!(ma.closed(), Some(Error::Closed));
 }
 
+fn global_requests(f: Factory) {
+    let (ma, mb) = f();
+    thread::scope(|s| {
+        s.spawn(|| {
+            let req = mb.accept_global(WAIT).unwrap();
+            assert_eq!((req.kind(), req.params()), ("tcpip_forward", &[0xa0][..]));
+            req.reply(true, vec![0xa1, 0x00, 0x01]).unwrap();
+            // Dropping a request unanswered answers false.
+            drop(mb.accept_global(WAIT).unwrap());
+        });
+        assert_eq!(
+            ma.global("tcpip_forward", vec![0xa0], WAIT).unwrap(),
+            (true, vec![0xa1, 0x00, 0x01])
+        );
+        assert!(!ma.global("other", Vec::new(), WAIT).unwrap().0);
+    });
+    // Unanswered within the timeout, then answered late: the late reply
+    // is dropped and the connection stays healthy.
+    assert_eq!(
+        ma.global("slow", Vec::new(), Duration::from_millis(50)),
+        Err(Error::TimedOut)
+    );
+    mb.accept_global(WAIT)
+        .unwrap()
+        .reply(true, Vec::new())
+        .unwrap();
+    ma.ping(WAIT).unwrap();
+    assert!(ma.closed().is_none() && mb.closed().is_none());
+    // Both directions.
+    thread::scope(|s| {
+        s.spawn(|| {
+            ma.accept_global(WAIT)
+                .unwrap()
+                .reply(true, Vec::new())
+                .unwrap()
+        });
+        assert!(mb.global("back", Vec::new(), WAIT).unwrap().0);
+    });
+    assert_eq!(
+        ma.accept_global(Duration::from_millis(10)).unwrap_err(),
+        Error::TimedOut
+    );
+    ma.close();
+    assert_eq!(ma.global("x", Vec::new(), WAIT), Err(Error::Closed));
+    assert_eq!(ma.accept_global(WAIT).unwrap_err(), Error::Closed);
+}
+
 macro_rules! suite {
     ($module:ident, $factory:path) => {
         mod $module {
@@ -372,6 +419,10 @@ macro_rules! suite {
             #[test]
             fn healthy() {
                 super::healthy($factory);
+            }
+            #[test]
+            fn global_requests() {
+                super::global_requests($factory);
             }
         }
     };
