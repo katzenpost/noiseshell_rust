@@ -57,6 +57,14 @@ tempfile = "3.27.0"
 [profile.dev.package.pq-mceliece]
 opt-level = 3
 
+# pq-mceliece's key generation and encapsulation are generic (over the seed
+# and the RNG), so they are monomorphised, and optimised or not, in hpqc,
+# which calls them. Unoptimized they make an ephemeral mceliece8192128 key
+# take seconds, and a pqXX handshake under a loaded test run can overrun
+# the 10 s handshake deadline.
+[profile.dev.package.hpqc]
+opt-level = 3
+
 [profile.dev.package.argon2]
 opt-level = 3
 
