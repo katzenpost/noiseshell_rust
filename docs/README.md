@@ -260,8 +260,9 @@ client.
   whichever `Wait` returns first. Exits are worded as Go words them
   (`exit status 1`, `signal: killed`).
 - A session spawned by a root broker gets the account's groups from
-  `/etc/group` and, as in Go, no login shell (`/bin/sh`); `os/user` has
-  none.
+  `/etc/group` and, as in Go, the account's login shell from getent(1),
+  dscl(1) on macOS or `/etc/passwd`, never the broker's `$SHELL`
+  (`/bin/sh`, with a warning, when the lookup fails).
 - The session role gets Go's file mode and forwarding flags
   (`--file-root`, `--file-read-only`, `--file-allow`, `--file-deny`,
   `--forward-local`, `--forward-remote`, `--forward-gateway-ports`) and

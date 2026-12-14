@@ -29,6 +29,7 @@ use crate::config::{self, AUTHORIZED_FILE};
 use crate::conn::{Authorizer, FileAuthorizer, UserAuthorizer};
 use crate::keyfile::{self, KeyKind};
 use crate::log::Logger;
+use crate::loginshell;
 use crate::sys::{self, Credential};
 use crate::transport::{self, tcp};
 
@@ -47,7 +48,12 @@ pub struct Supervisor {
     listeners: Vec<BoundListener>,
     policy: SandboxPolicy,
     refusal: Refusal,
+    /// Resolves an account's login shell: the system user database's.
+    shell_lookup: Box<ShellLookup>,
 }
+
+/// Resolves an account's login shell.
+type ShellLookup = dyn Fn(&str) -> Result<String, loginshell::Error> + Send + Sync;
 
 /// One bound listener, its socket waiting to be handed to the transport.
 struct BoundListener {
@@ -106,6 +112,7 @@ impl Supervisor {
             listeners: Vec::new(),
             policy,
             refusal: Refusal::default(),
+            shell_lookup: Box::new(loginshell::lookup),
         })
     }
 
@@ -410,10 +417,8 @@ impl Supervisor {
             );
             c.send(T_AUTHORIZE_NO, &[])
         };
-        let (params, credential) = match self.account(&req.user, accounts) {
-            Ok(a) => a,
-            Err(e) => return refuse(&e),
-        };
+        // Authorize before resolving the account: account runs the login
+        // shell lookup, which an unauthenticated client must not trigger.
         let authorized = match accounts {
             Accounts::Root(a) => a.authorize(&req.user, &req.scheme, &req.key),
             Accounts::Own { authorizer, .. } => {
@@ -423,6 +428,10 @@ impl Supervisor {
         if let Err(e) = authorized {
             return refuse(&e);
         }
+        let (params, credential) = match self.account(&req.user, accounts) {
+            Ok(a) => a,
+            Err(e) => return refuse(&e),
+        };
         let (trans_end, sess_end) = ipc::raw_pair()?;
         let log_s = dup_stderr().map_err(|e| ipc::Error::Violation(e.to_string()))?;
         let child = Role::spawn(
@@ -492,15 +501,16 @@ impl Supervisor {
                 }
                 params.home = user.home.clone();
                 params.file_root = file_root(&self.cfg, &user.home);
-                params.shell = std::env::var("SHELL").unwrap_or_default();
+                params.shell =
+                    loginshell::account_shell(&*self.shell_lookup, &user.name, &self.log);
                 Ok((params, None))
             }
             Accounts::Root(authorizer) => {
                 let account = authorizer.user(name)?;
                 params.home = account.home.clone();
                 params.file_root = file_root(&self.cfg, &account.home);
-                // The session falls back to /bin/sh, as Go's does: os/user
-                // has no login shell.
+                params.shell =
+                    loginshell::account_shell(&*self.shell_lookup, &account.name, &self.log);
                 let credential = Credential {
                     uid: account.uid,
                     gid: account.gid,
@@ -671,6 +681,130 @@ mod tests {
     use super::*;
     use std::io::{ErrorKind, Read, Write};
     use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::session::DEFAULT_SHELL;
+
+    /// A shell no host's `$SHELL` names, so a session that gets it got the
+    /// lookup's answer and not the inherited environment's.
+    const ACCOUNT_SHELL: &str = "/nonexistent/account/bash";
+
+    fn supervisor(
+        lookup: impl Fn(&str) -> Result<String, loginshell::Error> + Send + Sync + 'static,
+    ) -> Supervisor {
+        let cfg = config::Server::default();
+        Supervisor {
+            policy: SandboxPolicy::new(&cfg).unwrap(),
+            cfg,
+            log: Logger::discard(),
+            scheme: String::new(),
+            public: Vec::new(),
+            kind: KeyKind::Nike,
+            verbose: false,
+            listeners: Vec::new(),
+            refusal: Refusal::default(),
+            shell_lookup: Box::new(lookup),
+        }
+    }
+
+    fn fixed(
+        shell: Result<&'static str, &'static str>,
+    ) -> impl Fn(&str) -> Result<String, loginshell::Error> + Send + Sync + 'static {
+        move |_| {
+            shell
+                .map(str::to_string)
+                .map_err(|e| loginshell::Error::Lookup(e.into()))
+        }
+    }
+
+    fn own(name: &str) -> Accounts {
+        Accounts::Own {
+            authorizer: FileAuthorizer {
+                user: name.to_string(),
+                path: PathBuf::from("/nonexistent/authorized.toml"),
+                uid: None,
+            },
+            user: crate::user::User {
+                name: name.to_string(),
+                home: format!("/home/{name}"),
+            },
+        }
+    }
+
+    /// The current account when the password database lists it, for the
+    /// root path, which looks the account up.
+    fn listed_account() -> Option<String> {
+        let name = crate::user::current().name;
+        crate::user::account(&name).map(|a| a.name)
+    }
+
+    #[test]
+    fn sessions_get_the_account_shell() {
+        let cases = [
+            (Ok(ACCOUNT_SHELL), ACCOUNT_SHELL),
+            (Err("no getent"), DEFAULT_SHELL),
+            (Ok(""), DEFAULT_SHELL),
+        ];
+        for (lookup, want) in cases {
+            let s = supervisor(fixed(lookup));
+            let (params, credential) = s.account("alice", &own("alice")).unwrap();
+            assert!(credential.is_none());
+            assert_eq!(params.shell, want, "unprivileged, lookup {lookup:?}");
+            let Some(name) = listed_account() else {
+                continue;
+            };
+            let root = Accounts::Root(UserAuthorizer::default());
+            let (params, credential) = s.account(&name, &root).unwrap();
+            assert!(credential.is_some());
+            assert_eq!(params.shell, want, "root, lookup {lookup:?}");
+        }
+    }
+
+    #[test]
+    fn the_lookup_asks_for_the_account() {
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let s = supervisor(move |name| {
+            seen.lock().unwrap().push(name.to_string());
+            Ok(ACCOUNT_SHELL.to_string())
+        });
+        s.account("alice", &own("alice")).unwrap();
+        let mut want = vec!["alice".to_string()];
+        if let Some(name) = listed_account() {
+            s.account(&name, &Accounts::Root(UserAuthorizer::default()))
+                .unwrap();
+            want.push(name);
+        }
+        assert_eq!(*asked.lock().unwrap(), want);
+    }
+
+    /// An unauthorized client is refused before its account is resolved,
+    /// so it cannot make the broker run getent or dscl.
+    #[test]
+    fn refusal_precedes_the_shell_lookup() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let n = lookups.clone();
+        let s = supervisor(move |_| {
+            n.fetch_add(1, Ordering::SeqCst);
+            Ok(ACCOUNT_SHELL.to_string())
+        });
+        let (broker, transport) = ipc::pair().unwrap();
+        let transport = Conn::new(transport).unwrap();
+        let req = Authorize {
+            user: "alice".into(),
+            scheme: "x25519".into(),
+            key: vec![0; 32],
+        };
+        s.authorize(&broker, &req.encode(), &own("alice")).unwrap();
+        let (t, _, _) = transport.recv().unwrap();
+        assert_eq!(t, T_AUTHORIZE_NO);
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            0,
+            "looked up a refused account"
+        );
+    }
 
     /// The broker's reference to a sent transport end lasts exactly as
     /// long as the session: while the session runs, the end is open even
