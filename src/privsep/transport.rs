@@ -5,6 +5,7 @@
 //! network and the per-connection socketpair. It opens no file and no
 //! socket after setup; the sandbox enforces that.
 
+use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -258,6 +259,17 @@ impl TransportRole {
             caps,
             ..
         } = pending;
+        // The session must read end of file however this connection ends,
+        // and closing this end does not give it that: the broker keeps a
+        // reference to it until the session exits (see the supervisor's
+        // authorize). The guard shuts the socket itself down on every way
+        // out.
+        let Ok(teardown) = socketpair.try_clone() else {
+            let _ = socketpair.shutdown(Shutdown::Both);
+            conn.close();
+            return;
+        };
+        let _teardown = ShutdownOnDrop(teardown);
         let material = match session.export(&spec.protocol) {
             Ok(m) => m,
             Err(e) => {
@@ -301,5 +313,14 @@ impl TransportRole {
             Ok((T_AUTHORIZE_OK, _, Some(fd))) => Ok(UnixStream::from(fd)),
             _ => Err(()),
         }
+    }
+}
+
+/// Shuts a socket down in both directions when dropped.
+struct ShutdownOnDrop(UnixStream);
+
+impl Drop for ShutdownOnDrop {
+    fn drop(&mut self) {
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
