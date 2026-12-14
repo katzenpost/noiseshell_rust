@@ -442,8 +442,21 @@ impl Supervisor {
                 ("user", &req.user),
             ],
         );
-        child.reap();
-        c.send_fd(T_AUTHORIZE_OK, &[], Some(trans_end.as_fd()))
+        let sent = c.send_fd(T_AUTHORIZE_OK, &[], Some(trans_end.as_fd()));
+        // The broker keeps its reference to the transport's end until the
+        // session exits, so the socket is never referenced only by the
+        // message in flight. XNU's unix socket garbage collector can run
+        // while the transport's recvmsg has taken the message off its
+        // queue but not yet installed the descriptor; it then sees a
+        // socket with no reference outside a message and no message
+        // holding it, and flushes it: the transport receives a socket
+        // that reads end of file at once (writes still work), and the
+        // connection ends just after the hand-off. The transport shuts
+        // its end down when it is done with it, so this reference delays
+        // no end of file. An end that was not sent is closed now, so the
+        // session waiting for its hand-off reads end of file.
+        child.reap_holding(sent.is_ok().then_some(trans_end));
+        sent
     }
 
     /// The session parameters of an account and, for a root broker, the
@@ -616,11 +629,12 @@ impl Role {
         });
     }
 
-    /// Reaps a session when it exits.
-    fn reap(mut self) {
+    /// Reaps a session when it exits, and only then closes `held`.
+    fn reap_holding(mut self, held: Option<OwnedFd>) {
         if let Some(mut child) = self.child.take() {
             thread::spawn(move || {
                 let _ = child.wait();
+                drop(held);
             });
         }
     }
@@ -650,4 +664,51 @@ fn bound_addr(transport_name: &str, socket: BorrowedFd<'_>, listen: &str) -> Res
 /// An account's `[file]` root, resolved against its home directory.
 fn file_root(cfg: &config::Server, home: &str) -> String {
     cfg.file.root_for(home).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    /// The broker's reference to a sent transport end lasts exactly as
+    /// long as the session: while the session runs, the end is open even
+    /// with every other copy closed (so it is never referenced only by a
+    /// message in flight, which XNU's garbage collector may flush), and
+    /// once the session exits it is closed.
+    #[test]
+    fn a_sent_end_is_held_until_the_session_exits() {
+        let (held, peer) = UnixStream::pair().unwrap();
+        let mut session = Command::new("/bin/sh")
+            .args(["-c", "read line"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = session.stdin.take().unwrap();
+        let role = Role {
+            name: ROLE_SESSION,
+            child: Some(session),
+        };
+        role.reap_holding(Some(OwnedFd::from(held)));
+        let mut peer = peer;
+        peer.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 1];
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(
+            peer.read(&mut buf).map_err(|e| e.kind()),
+            Err(ErrorKind::WouldBlock),
+            "the end was closed while the session runs"
+        );
+        stdin.write_all(b"\n").unwrap();
+        drop(stdin);
+        peer.set_nonblocking(false).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert_eq!(
+            peer.read(&mut buf).unwrap(),
+            0,
+            "the end outlived the session"
+        );
+    }
 }
