@@ -44,6 +44,7 @@ pub mod frame;
 pub mod hostline;
 pub mod keyfile;
 pub mod log;
+pub mod loginshell;
 pub mod master;
 pub mod mux;
 pub mod netaddr;

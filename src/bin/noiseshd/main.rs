@@ -25,6 +25,7 @@ use noisesh::forward;
 use noisesh::hostline;
 use noisesh::keyfile;
 use noisesh::log::{Level, Logger};
+use noisesh::loginshell;
 use noisesh::netaddr::split_host_port;
 use noisesh::privsep::session::{Session, SessionParams};
 use noisesh::privsep::supervisor::Supervisor;
@@ -411,7 +412,7 @@ fn run_in_process(cfg: &config::Server, log: Logger) -> Result<(), Error> {
             options: ServerOptions {
                 user: user.name.clone(),
                 home: user.home.clone(),
-                shell: std::env::var("SHELL").unwrap_or_default(),
+                shell: loginshell::account_shell(&loginshell::lookup, &user.name, &log),
                 accept_env: {
                     let cfg = cfg.clone();
                     Arc::new(move |name| cfg.env_accepted(name))
