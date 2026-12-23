@@ -28,8 +28,10 @@ struct Inner {
     closed: bool,
     /// The server's last output or pong.
     last_heard: Instant,
-    /// The notice shown on the top row, if any.
+    /// The notice shown on the top rows, if any.
     banner: String,
+    /// What the banner adds after the last contact.
+    late_note: String,
     /// Cells overwritten on the real terminal.
     drawn: BTreeSet<(isize, isize)>,
     /// The real cursor is not the model's.
@@ -81,6 +83,7 @@ impl Terminal {
                 closed: false,
                 last_heard,
                 banner: String::new(),
+                late_note: String::new(),
                 drawn: BTreeSet::new(),
                 cursor_drawn: false,
             }),
@@ -165,6 +168,12 @@ impl Terminal {
         t.engine.now().saturating_duration_since(t.last_heard)
     }
 
+    /// Sets what the banner says after the last contact, for as long as it
+    /// is up: a session that cannot come back by itself says so.
+    pub fn set_late_note(&self, note: &str) {
+        self.lock().late_note = note.to_string();
+    }
+
     /// Folds a measured round trip into the engine's triggers.
     pub fn rtt_sample(&self, d: Duration) {
         let mut t = self.lock();
@@ -184,7 +193,12 @@ impl Terminal {
         let t = &mut *t;
         let silence = t.engine.now().saturating_duration_since(t.last_heard);
         let notice = if silence > SERVER_LATE_THRESHOLD {
-            banner(silence.as_secs())
+            let mut notice = banner(silence.as_secs());
+            if !t.late_note.is_empty() {
+                notice.push(' ');
+                notice.push_str(&t.late_note);
+            }
+            notice
         } else {
             String::new()
         };
@@ -375,50 +389,69 @@ impl Inner {
     }
 
     /// The banner over the top row in inverse video, padded to the width
-    /// (mosh's notification bar).
+    /// (mosh's notification bar), and over the rows below when its words
+    /// do not fit on one.
     fn banner_cells(&self) -> Vec<Shown> {
         if self.banner.is_empty() {
             return Vec::new();
         }
-        let (cols, _) = self.size();
+        let (cols, rows) = self.size();
         let rend = Rendition {
             attrs: ATTR_INVERSE,
             ..Rendition::default()
         };
+        let cell = |row, col, content: String| Shown {
+            row,
+            col,
+            cell: Cell {
+                content,
+                width: 1,
+                rend,
+            },
+        };
         let mut cells = Vec::new();
-        let mut col = 0;
-        for c in self.banner.chars() {
-            if col >= cols {
-                break;
+        let width = usize::try_from(cols).unwrap_or(0);
+        for (row, line) in (0..rows).zip(wrap_words(&self.banner, width)) {
+            let mut col = 0;
+            for c in line.chars() {
+                if col >= cols {
+                    break;
+                }
+                if rune_width(c) != 1 {
+                    continue;
+                }
+                cells.push(cell(row, col, c.to_string()));
+                col += 1;
             }
-            if rune_width(c) != 1 {
-                continue;
+            while col < cols {
+                cells.push(cell(row, col, " ".to_string()));
+                col += 1;
             }
-            cells.push(Shown {
-                row: 0,
-                col,
-                cell: Cell {
-                    content: c.to_string(),
-                    width: 1,
-                    rend,
-                },
-            });
-            col += 1;
-        }
-        while col < cols {
-            cells.push(Shown {
-                row: 0,
-                col,
-                cell: Cell {
-                    content: " ".to_string(),
-                    width: 1,
-                    rend,
-                },
-            });
-            col += 1;
         }
         cells
     }
+}
+
+/// Breaks `s` at spaces into lines of at most `width` characters; a word
+/// longer than that has a line to itself.
+fn wrap_words(s: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        if line.is_empty() {
+            line.push_str(word);
+        } else if line.chars().count() + 1 + word.chars().count() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(std::mem::take(&mut line));
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 #[cfg(test)]

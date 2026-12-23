@@ -494,6 +494,31 @@ visible on the wire to a Go peer.
   one; Go keeps every old path's socket until the connection closes.
 - Only a dialed connection has a migrator (`conn::Client::migrator`), as
   only a client migrates in Go.
+- A failed migration needs no spare socket. quic-go registers the
+  connection on the probing socket, so Go keeps a failed try's socket and
+  reuses it on the next; here the endpoint goes back to its old socket and
+  the probing one closes, which leaves the connection as it was.
+
+### Outages and timeouts
+
+From noiseshell_go's PR 60 (long outages), PR 64 (no route) and its 30 s
+handshake timeout, with the same `idle_timeout` key on a `[[listener]]`
+and a `[[host]]`, the same syntax (a Go duration such as `"90m"` or
+`"720h"`, or whole days such as `"30d"`), the same default and limit of a
+year, and the same banner text on TCP.
+
+- quinn accepts an idle timeout of up to 2^62 - 1 ms; a year is kept as
+  the limit, as Go's (quic-go overflows at about 292 years), and a value
+  above it is refused when the transport is built.
+- quinn has no handshake idle timeout. `quic::HANDSHAKE_TIMEOUT`, 30 s as
+  Go's quic-go `HandshakeIdleTimeout`, bounds the whole QUIC handshake
+  instead, on the client's dial and on each handshake a listener accepts.
+- quinn-udp counts every failed send but `WouldBlock` as a lost datagram.
+  Go counts only the no-route errors (`EHOSTUNREACH`, `ENETUNREACH`,
+  `ENETDOWN`, `EADDRNOTAVAIL`) as loss and ends the connection on any
+  other; here those others are loss too. As in Go, a dial whose handshake
+  sends fail with a no-route error fails at once with that error, rather
+  than after the handshake timeout.
 
 ### OSC 7577
 

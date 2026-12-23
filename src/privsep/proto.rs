@@ -13,6 +13,7 @@
 //! encoded into buffers wiped on drop and decoded without leaving copies.
 
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretSlice};
 use zeroize::Zeroizing;
@@ -96,6 +97,10 @@ pub struct ListenerSpec {
     pub daemon: String,
     /// The pigeonhole state directory (Go only; empty here).
     pub state_dir: String,
+    /// The config entry's `idle_timeout`, zero for the transport's
+    /// default; on the wire an integer of nanoseconds, as Go writes a
+    /// `time.Duration`.
+    pub idle_timeout: Duration,
 }
 
 /// The transport's question to the broker after a handshake.
@@ -261,8 +266,16 @@ fn decode_instance(value: Option<Value>) -> Result<Instance, cbor::Error> {
     Ok(instance)
 }
 
+/// The longest duration Go's int64 of nanoseconds holds.
+const GO_DURATION_MAX: u64 = i64::MAX as u64;
+
+/// `d` in nanoseconds, as Go's `time.Duration` holds it.
+fn duration_nanos(d: Duration) -> u64 {
+    u64::try_from(d.as_nanos()).map_or(GO_DURATION_MAX, |n| n.min(GO_DURATION_MAX))
+}
+
 fn decode_listener(value: Value) -> Result<ListenerSpec, cbor::Error> {
-    let mut f = Fields::new(value, 7, "listener")?;
+    let mut f = Fields::new(value, 8, "listener")?;
     Ok(ListenerSpec {
         fd: f.int(0)?,
         transport: f.text(1)?,
@@ -271,6 +284,7 @@ fn decode_listener(value: Value) -> Result<ListenerSpec, cbor::Error> {
         listen: f.text(4)?,
         daemon: f.text(5)?,
         state_dir: f.text(6)?,
+        idle_timeout: Duration::from_nanos(f.uint(7, GO_DURATION_MAX)?),
     })
 }
 
@@ -283,6 +297,7 @@ fn listener_bytes(l: &ListenerSpec) -> Vec<u8> {
     m.text(4, &l.listen);
     m.text(5, &l.daemon);
     m.text(6, &l.state_dir);
+    m.uint(7, duration_nanos(l.idle_timeout));
     m.finish().to_vec()
 }
 

@@ -83,12 +83,16 @@ impl Drop for Heartbeat {
 /// "last contact" banner every [`TICK_INTERVAL`], pings the server every
 /// [`PING_INTERVAL`] (the round-trip estimate, and a sign of life when
 /// nothing else comes), and when the server has been silent for
-/// [`PORT_HOP_INTERVAL`] calls `roam`, at most once per interval, to move
-/// the connection to a fresh socket, as mosh hops ports.
+/// `hop` ([`PORT_HOP_INTERVAL`]) calls `roam`, at most once per `hop`, to
+/// move the connection to a fresh socket, as mosh hops ports. It keeps
+/// trying for as long as the silence lasts, however long that is: there
+/// is no count of failed tries after which it gives up, so a client back
+/// from hours offline gets onto the connection again.
 pub(super) fn heartbeat(
     pinger: Pinger,
     terminal: Arc<Terminal>,
     roam: Option<Roam>,
+    hop: Duration,
     log: Logger,
 ) -> Heartbeat {
     let (stop, stopped) = mpsc::channel::<()>();
@@ -130,9 +134,9 @@ pub(super) fn heartbeat(
                     next_ping = now + PING_INTERVAL;
                     ping();
                 }
-                let due = last_hop.is_none_or(|t| now.duration_since(t) >= PORT_HOP_INTERVAL);
+                let due = last_hop.is_none_or(|t| now.duration_since(t) >= hop);
                 if let Some(roam) = &roam
-                    && terminal.silence() >= PORT_HOP_INTERVAL
+                    && terminal.silence() >= hop
                     && due
                     && !hopping.swap(true, Ordering::AcqRel)
                 {
@@ -141,7 +145,7 @@ pub(super) fn heartbeat(
                     let spawned = thread::Builder::new()
                         .name("noisesh-roam".to_string())
                         .spawn(move || {
-                            match roam(PORT_HOP_INTERVAL) {
+                            match roam(hop) {
                                 Ok(()) => log.debug("migrated the connection to a new socket", &[]),
                                 Err(e) => {
                                     log.debug("migrating the connection failed", &[("err", &e)])

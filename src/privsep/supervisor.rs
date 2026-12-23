@@ -188,6 +188,7 @@ impl Supervisor {
                     listen: l.listen.clone(),
                     daemon: l.daemon.clone(),
                     state_dir: l.state_dir.clone(),
+                    idle_timeout: l.idle_timeout.0,
                 },
                 socket,
                 addr,

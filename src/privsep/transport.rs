@@ -138,6 +138,7 @@ fn listen(
     let options = transport::Options {
         daemon: spec.daemon.clone(),
         state_dir: spec.state_dir.clone(),
+        idle_timeout: spec.idle_timeout,
         ..transport::Options::default()
     };
     let tr = registry.lookup(&spec.transport)?(&options)?;
