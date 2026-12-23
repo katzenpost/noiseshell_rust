@@ -93,6 +93,7 @@ fn body(name: &str) -> Vec<u8> {
                 listen: "label".into(),
                 daemon: "/run/kpclientd.sock".into(),
                 state_dir: "/var/db/noisesh".into(),
+                idle_timeout: Duration::ZERO,
             }],
             ..config()
         }
@@ -338,4 +339,19 @@ fn the_decoder_accepts_what_go_accepts() {
         };
         assert_eq!(accepted, d["accepted"].as_bool().unwrap(), "{name}");
     }
+}
+
+/// A listener's idle_timeout reaches the transport role, which builds the
+/// transport from the spec (Go's `TestListenerSpecCarriesIdleTimeout`);
+/// unset, it is left off the wire, so the Go vectors above still match.
+#[test]
+fn listener_spec_carries_idle_timeout() {
+    let mut cfg = config();
+    cfg.listeners[1].idle_timeout = Duration::from_secs(7 * 24 * 3600);
+    let back = Config::decode(&cfg.encode()).unwrap();
+    assert_eq!(
+        back.listeners[1].idle_timeout,
+        cfg.listeners[1].idle_timeout
+    );
+    assert_eq!(back, cfg);
 }

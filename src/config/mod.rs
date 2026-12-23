@@ -5,6 +5,7 @@
 //! errors), under the XDG base directories, and the runtime directory
 //! for sockets.
 
+mod duration;
 mod files;
 mod resolve;
 
@@ -14,6 +15,7 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+pub use duration::{DURATION_ERROR, Duration, DurationError};
 pub use files::{
     AuthorizedFile, AuthorizedKey, Base64, KnownHost, KnownHostsFile, load_authorized,
     load_known_hosts, save_authorized, save_known_hosts, update_known_hosts,
@@ -194,6 +196,12 @@ pub struct Host {
     /// `pigeonhole:` and the service ID; a client keeps no state.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub daemon: String,
+    /// For the quic transport, how long the connection waits for a
+    /// server it hears nothing from (QUIC `max_idle_timeout`; the smaller
+    /// of the two sides' values applies). Unset is the transport's
+    /// default, a year.
+    #[serde(skip_serializing_if = "Duration::is_zero")]
+    pub idle_timeout: Duration,
 }
 
 impl Host {
@@ -203,6 +211,7 @@ impl Host {
         crate::transport::Options {
             proxy: self.proxy.clone(),
             daemon: self.daemon.clone(),
+            idle_timeout: self.idle_timeout.0,
             ..crate::transport::Options::default()
         }
     }
@@ -342,6 +351,14 @@ pub struct Listener {
     /// database, per label.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub state_dir: String,
+    /// For the quic transport, how long a connection whose client has
+    /// vanished (suspended, offline) is kept, and with it the client's
+    /// shell, waiting for the client to roam back (QUIC
+    /// `max_idle_timeout`; the smaller of the two sides' values applies).
+    /// Unset is the transport's default, a year, so a session waits for
+    /// its client as mosh's does.
+    #[serde(skip_serializing_if = "Duration::is_zero")]
+    pub idle_timeout: Duration,
 }
 
 impl Listener {
@@ -351,6 +368,7 @@ impl Listener {
         crate::transport::Options {
             daemon: self.daemon.clone(),
             state_dir: self.state_dir.clone(),
+            idle_timeout: self.idle_timeout.0,
             ..crate::transport::Options::default()
         }
     }

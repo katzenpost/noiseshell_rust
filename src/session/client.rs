@@ -41,6 +41,14 @@ pub struct Request {
     /// predicting session calls it when the server has been silent for
     /// [`PORT_HOP_INTERVAL`](super::PORT_HOP_INTERVAL).
     pub roam: Option<Roam>,
+    /// When set, follows "Last contact N seconds ago" on the banner: what
+    /// a session whose connection cannot roam tells the user about getting
+    /// back.
+    pub late_note: String,
+    /// The silence after which, and the interval at which, the heartbeat
+    /// calls `roam`; none is
+    /// [`PORT_HOP_INTERVAL`](super::PORT_HOP_INTERVAL) (tests shorten it).
+    pub port_hop: Option<Duration>,
 }
 
 /// Moves a connection to a fresh local socket within the timeout (phase
@@ -55,6 +63,7 @@ impl std::fmt::Debug for Request {
             .field("pty", &self.pty.is_some())
             .field("predict", &self.predict)
             .field("roam", &self.roam.is_some())
+            .field("late_note", &self.late_note)
             .finish_non_exhaustive()
     }
 }
@@ -152,6 +161,7 @@ fn run_on(
     let (terminal, mut stdout) = match (size, mode) {
         (Some((cols, rows)), Some(mode)) => {
             let t = Terminal::new(stdout, cols, rows, mode);
+            t.set_late_note(&request.late_note);
             (Some(Arc::new(t)), None)
         }
         _ => (None, Some(stdout)),
@@ -276,9 +286,16 @@ fn run_on(
     let _registration = cancel.on_cancel(move || {
         let _ = events.send(Ev::Cancelled);
     });
-    let heartbeat = terminal
-        .as_ref()
-        .map(|t| predict::heartbeat(pinger, Arc::clone(t), request.roam.clone(), log.clone()));
+    let heartbeat = terminal.as_ref().map(|t| {
+        let hop = request.port_hop.unwrap_or(predict::PORT_HOP_INTERVAL);
+        predict::heartbeat(
+            pinger,
+            Arc::clone(t),
+            request.roam.clone(),
+            hop,
+            log.clone(),
+        )
+    });
     let result = wait(channel, &queue, log);
     drop(heartbeat);
     if let Some(terminal) = terminal {

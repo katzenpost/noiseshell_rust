@@ -171,6 +171,72 @@ fn banner_comes_and_goes() {
     }
 }
 
+/// A late note follows the banner's count, wrapped at spaces onto the rows
+/// below it; the first output takes every row of it down.
+#[test]
+fn banner_late_note() {
+    const COLS: usize = 40;
+    const ROWS: usize = 6;
+    let sink = Sink::default();
+    let now = Arc::new(Mutex::new(Instant::now()));
+    let clock = Arc::clone(&now);
+    let tm = Terminal::with_clock(
+        Box::new(sink.clone()),
+        COLS,
+        ROWS,
+        Mode::Never,
+        Arc::new(move || *clock.lock().unwrap()),
+    );
+    tm.set_late_note("This session cannot follow a network change: reconnect.");
+    let (mut real, mut server) = (Screen::new(COLS, ROWS), Screen::new(COLS, ROWS));
+    let output = |s: &str, real: &mut Screen, server: &mut Screen| {
+        server.write(s.as_bytes());
+        tm.output(s.as_bytes(), 0).unwrap();
+        real.write(&sink.take());
+    };
+    output("top line\r\nsecond\r\n$ ", &mut real, &mut server);
+    *now.lock().unwrap() += Duration::from_secs(8);
+    tm.tick().unwrap();
+    real.write(&sink.take());
+    let want = [
+        "noisesh: Last contact 8 seconds ago.",
+        "This session cannot follow a network",
+        "change: reconnect.",
+    ];
+    for (row, w) in want.iter().enumerate() {
+        let row = row as isize;
+        let got: String = (0..COLS as isize)
+            .map(|c| real.cell(row, c).content)
+            .collect();
+        assert_eq!(got.trim_end(), *w, "row {row}");
+        assert!(
+            real.cell(row, COLS as isize - 1).rend.attrs & ATTR_INVERSE != 0,
+            "row {row}: banner not padded to the width"
+        );
+    }
+    assert!(
+        real.cell(want.len() as isize, 0).rend.attrs & ATTR_INVERSE == 0,
+        "banner drawn on row {}",
+        want.len()
+    );
+    assert_eq!(real.cursor(), (2, 2), "cursor moved");
+    output("x", &mut real, &mut server);
+    assert!(screens_equal(&real, &server), "banner not taken down");
+}
+
+#[test]
+fn wrap_words_at_spaces() {
+    for (s, width, want) in [
+        ("a bb ccc", 4, vec!["a bb", "ccc"]),
+        ("a bb ccc", 8, vec!["a bb ccc"]),
+        ("abcdefgh ij", 4, vec!["abcdefgh", "ij"]),
+        ("  a   b  ", 3, vec!["a b"]),
+        ("", 10, vec![]),
+    ] {
+        assert_eq!(wrap_words(s, width), want, "wrap_words({s:?}, {width})");
+    }
+}
+
 /// Drives a Terminal with a "real" terminal (a model fed everything the
 /// Terminal writes) and the server's screen (a model fed only the
 /// server's output). Restored, the real terminal must equal the server's

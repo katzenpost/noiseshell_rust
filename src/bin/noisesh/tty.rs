@@ -10,8 +10,10 @@ use clap::{Arg, ArgAction, Command};
 use clap_complete::Shell;
 use noisesh::cancel::Cancel;
 use noisesh::channel::{Pty, Winch};
+use noisesh::config::Host;
 use noisesh::sshcompat::{Invocation, MAX_FORCE_TTY};
 use noisesh::term::{self, RawMode};
+use noisesh::transport::{self, tcp};
 use signal_hook::consts::{SIGINT, SIGTERM, SIGWINCH};
 use signal_hook::iterator::Signals;
 
@@ -182,4 +184,56 @@ pub fn completion(shell: &str) -> Result<(), String> {
     })?;
     clap_complete::generate(shell, &mut command(), "noisesh", &mut io::stdout());
     Ok(())
+}
+
+/// Follows the "last contact" banner on a session over the tcp transport,
+/// which cannot roam.
+pub const MSG_TCP_LATE: &str = "This session is over TCP and cannot follow a network change: reconnect, or set transport = \"quic\" for this host.";
+
+/// What the "last contact" banner adds on a session to `host` when a
+/// network change would strand it: a TCP connection stays on the address
+/// it was opened from, so over the tcp transport the banner says the
+/// session will not follow the client, rather than count as if it might.
+/// Other transports add nothing.
+pub fn late_note(host: &Host) -> String {
+    if host.transport != transport::NAME_TCP {
+        return String::new();
+    }
+    match tcp::split_address(&host.address) {
+        Ok(tcp::Address::Tcp(_)) => MSG_TCP_LATE.to_string(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only a session over the tcp transport to a TCP address is told it
+    /// cannot follow a network change; quic roams, and socks and
+    /// pigeonhole connections, and unix sockets, are not the client's to
+    /// move.
+    #[test]
+    fn late_note_only_on_tcp() {
+        for (transport, address, want) in [
+            ("tcp", "example.org:49361", MSG_TCP_LATE),
+            ("tcp", "tcp:[2001:db8::1]:49361", MSG_TCP_LATE),
+            ("tcp", "unix:/run/noiseshd.sock", ""),
+            ("", "example.org:49361", ""),
+            ("quic", "example.org:49361", ""),
+            ("socks", "example.org:49361", ""),
+            ("pigeonhole", "pigeonhole:abc", ""),
+        ] {
+            let host = Host {
+                transport: transport.into(),
+                address: address.into(),
+                ..Host::default()
+            };
+            assert_eq!(
+                late_note(&host),
+                want,
+                "transport {transport:?} address {address:?}"
+            );
+        }
+    }
 }

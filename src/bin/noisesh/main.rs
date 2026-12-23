@@ -178,6 +178,7 @@ fn client(args: &[String]) -> Result<i32, String> {
         let roam: session::Roam = Arc::new(move |timeout| m.migrate(None, timeout));
         roam
     });
+    let late_note = tty::late_note(&t.host);
     let mux = Arc::new(client.mux);
 
     // Become the master for later invocations of the same tuple.
@@ -188,7 +189,7 @@ fn client(args: &[String]) -> Result<i32, String> {
             Ok(server) => {
                 log.debug("connection master", &[("socket", &path.display())]);
                 let server = Arc::new(server.with_files(file_opener(&mux)));
-                let handler = master_handler(&mux, &cancel, &log, roam.clone());
+                let handler = master_handler(&mux, &cancel, &log, roam.clone(), late_note.clone());
                 let serving = Arc::clone(&server);
                 std::thread::spawn(move || serving.serve(&handler));
                 Some(MasterGuard(server))
@@ -239,6 +240,8 @@ fn client(args: &[String]) -> Result<i32, String> {
             resize,
             predict: predicted,
             roam,
+            late_note,
+            port_hop: None,
         },
         Stdio {
             stdin,
@@ -301,6 +304,7 @@ fn master_handler(
     cancel: &Cancel,
     log: &Logger,
     roam: Option<session::Roam>,
+    late_note: String,
 ) -> master::Handler {
     let mux = Arc::clone(mux);
     let global = cancel.clone();
@@ -322,6 +326,8 @@ fn master_handler(
                     // An unknown mode from a thin client predicts nothing.
                     predict: request.predict.parse::<Mode>().ok(),
                     roam: roam.clone(),
+                    late_note: late_note.clone(),
+                    port_hop: None,
                 },
                 stdio,
                 session_cancel,

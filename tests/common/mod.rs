@@ -11,6 +11,7 @@ pub mod phase4;
 pub mod pigeonhole;
 pub mod scenarios;
 pub mod socks5;
+pub mod udprelay;
 
 /// Reads a file under `testdata/`.
 pub fn testdata(name: &str) -> String {

@@ -118,7 +118,7 @@ impl From<Error> for io::Error {
 
 /// The settings a `[[host]]` or `[[listener]]` entry can carry: `socks`
 /// uses the proxy; `pigeonhole` the daemon and, on a listener, the state
-/// directory.
+/// directory; `quic` the idle timeout.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Options {
     /// A SOCKS5 proxy URL such as `socks5://127.0.0.1:9050`.
@@ -128,6 +128,9 @@ pub struct Options {
     pub daemon: String,
     /// A pigeonhole listener's service key and database, per label.
     pub state_dir: String,
+    /// How long a quic connection may go without a packet from the peer
+    /// before it is closed; zero is the transport's default.
+    pub idle_timeout: Duration,
 }
 
 /// A transport: it dials and listens.
